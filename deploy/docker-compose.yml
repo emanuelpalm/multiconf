@@ -1,0 +1,82 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: conf-redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--bind", "127.0.0.1"]
+    network_mode: host
+    healthcheck:
+      test: ["CMD", "redis-cli", "-h", "127.0.0.1", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: conf-livekit
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+      TURN_DOMAIN: "${TURN_DOMAIN}"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    command: ["--config", "/etc/livekit.yaml"]
+
+  caddy:
+    image: livekit/caddyl4:latest
+    container_name: conf-caddy
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - livekit
+      - control-server
+    environment:
+      APP_DOMAIN: "${APP_DOMAIN}"
+      LK_DOMAIN: "${LK_DOMAIN}"
+      TURN_DOMAIN: "${TURN_DOMAIN}"
+      ACME_EMAIL: "${ACME_EMAIL}"
+    volumes:
+      - ./caddy.yaml:/etc/caddy/caddy.yaml:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    command: ["caddy", "run", "--config", "/etc/caddy/caddy.yaml"]
+
+  control-server:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    container_name: conf-control-server
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - livekit
+    environment:
+      NODE_ENV: production
+      HOST: "127.0.0.1"
+      PORT: "${PORT:-3000}"
+      LIVEKIT_URL: "${LIVEKIT_URL:-http://127.0.0.1:7880}"
+      PUBLIC_LIVEKIT_URL: "${PUBLIC_LIVEKIT_URL:-wss://${LK_DOMAIN}}"
+      LIVEKIT_API_KEY: "${LIVEKIT_API_KEY}"
+      LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET}"
+      ROOM_NAME: "${ROOM_NAME:-conference-main}"
+      VENUES: "${VENUES:-venue-a,venue-b}"
+      COOKIE_SECRET: "${COOKIE_SECRET}"
+      ORCHESTRATOR_PASS: "${ORCHESTRATOR_PASS}"
+      VIEWER_PASS: "${VIEWER_PASS}"
+      VENUE_A_KEY: "${VENUE_A_KEY}"
+      VENUE_B_KEY: "${VENUE_B_KEY}"
+      OBS_KEY: "${OBS_KEY}"
+      VENUE_KEYS: "${VENUE_KEYS:-}"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:${PORT:-3000}/api/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  caddy_data:
+  caddy_config:
