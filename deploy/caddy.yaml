@@ -1,0 +1,91 @@
+logging:
+  logs:
+    default:
+      format:
+        encoder: console
+      level: INFO
+
+storage:
+  module: file_system
+  root: /data
+
+apps:
+  tls:
+    automation:
+      policies:
+        - subjects:
+            - "{env.APP_DOMAIN}"
+            - "{env.LK_DOMAIN}"
+            - "{env.TURN_DOMAIN}"
+          issuers:
+            - module: acme
+              email: "{env.ACME_EMAIL}"
+
+  # Layer-4 TCP :443 TLS SNI multiplexing for single-IPv4 firewall traversal.
+  # app.domain  -> HTTP reverse proxy (:8443 internal loopback) -> Hono (:3000)
+  # lk.domain   -> HTTP/WS reverse proxy (:8443 internal loopback) -> LiveKit (:7880)
+  # turn.domain -> TLS termination + raw TCP proxy -> LiveKit TURN/TLS (:5349)
+  layer4:
+    servers:
+      sni_443:
+        listen:
+          - ":443"
+        routes:
+          - match:
+              - tls:
+                  sni:
+                    - "{env.TURN_DOMAIN}"
+            handle:
+              - handler: tls
+              - handler: proxy
+                upstreams:
+                  - dial:
+                      - "127.0.0.1:5349"
+          - match:
+              - tls:
+                  sni:
+                    - "{env.APP_DOMAIN}"
+                    - "{env.LK_DOMAIN}"
+            handle:
+              - handler: tls
+              - handler: proxy
+                upstreams:
+                  - dial:
+                      - "127.0.0.1:8443"
+
+  http:
+    http_port: 80
+    servers:
+      # ACME HTTP-01 challenge and HTTP->HTTPS redirect
+      http_redirect:
+        listen:
+          - ":80"
+        routes:
+          - handle:
+              - handler: static_response
+                status_code: 308
+                headers:
+                  Location:
+                    - "https://{http.request.host}{http.request.uri}"
+
+      # Internal TLS-terminated loopback server fed by layer4 sni_443
+      internal_https:
+        listen:
+          - "127.0.0.1:8443"
+        automatic_https:
+          disable: true
+        routes:
+          - match:
+              - host:
+                  - "{env.APP_DOMAIN}"
+            handle:
+              - handler: reverse_proxy
+                upstreams:
+                  - dial: "127.0.0.1:3000"
+          - match:
+              - host:
+                  - "{env.LK_DOMAIN}"
+            handle:
+              - handler: reverse_proxy
+                upstreams:
+                  - dial: "127.0.0.1:7880"

@@ -1,0 +1,12 @@
+# Local development stack: LiveKit SFU in --dev mode (api key: devkey, secret: secret)
+# Start with: docker compose -f deploy/docker-compose.dev.yml up -d
+services:
+  livekit-dev:
+    image: livekit/livekit-server:latest
+    container_name: conf-livekit-dev
+    restart: unless-stopped
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "7882:7882/udp"
+    command: ["--dev", "--bind", "0.0.0.0", "--node-ip", "127.0.0.1"]
