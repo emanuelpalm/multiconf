@@ -60,6 +60,14 @@ impl OperatingMode {
             _ => None,
         }
     }
+
+    pub fn default_dev_api_key(&self) -> &'static str {
+        match self {
+            OperatingMode::VenueA => "venue-a-dev-key",
+            OperatingMode::VenueB => "venue-b-dev-key",
+            OperatingMode::ObsBridge => "obs-dev-key",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +141,10 @@ pub struct ClientConfig {
 
     // Network testing: force TURN/TCP relay mode when true
     pub force_relay: bool,
+
+    // Runtime-only flag (CLI): skip opening host cpal audio input/output devices
+    #[serde(skip)]
+    pub no_audio_io: bool,
 }
 
 impl Default for ClientConfig {
@@ -159,6 +171,7 @@ impl Default for ClientConfig {
             obs_venue_a_id: "venue-a".to_string(),
             obs_venue_b_id: "venue-b".to_string(),
             force_relay: false,
+            no_audio_io: false,
         }
     }
 }
