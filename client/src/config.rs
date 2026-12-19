@@ -79,6 +79,7 @@ pub enum VideoSourceKind {
 }
 
 impl VideoSourceKind {
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn display_name(&self) -> &'static str {
         match self {
             VideoSourceKind::Ndi => "NDI",
@@ -96,6 +97,7 @@ pub enum VideoCodecChoice {
 }
 
 impl VideoCodecChoice {
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn display_name(&self) -> &'static str {
         match self {
             VideoCodecChoice::Vp8 => "VP8",
@@ -194,6 +196,7 @@ impl ClientConfig {
         Ok(cfg)
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn save_to(&self, path: &Path) -> Result<()> {
         use std::io::Write;
 
@@ -255,6 +258,7 @@ impl ClientConfig {
         Self::load_from(&path)
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn save_default(&self) -> Result<()> {
         let path = Self::default_path()?;
         self.save_to(&path)

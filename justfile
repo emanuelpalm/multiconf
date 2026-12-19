@@ -13,7 +13,13 @@ setup:
     echo "==> Installing web dependencies..."
     (cd web && npm install)
     echo "==> Checking prerequisites..."
-    command -v docker >/dev/null && echo "  docker: OK" || echo "  docker: MISSING (required for local LiveKit SFU)"
+    if ! command -v docker >/dev/null 2>&1; then
+      echo "  docker: MISSING (required for local LiveKit SFU, or run 'livekit-server --dev')"
+    elif ! docker info >/dev/null 2>&1; then
+      echo "  docker: installed, but daemon is not running"
+    else
+      echo "  docker: OK"
+    fi
     command -v node >/dev/null && echo "  node:   $(node -v)" || echo "  node:   MISSING"
     command -v cargo >/dev/null && echo "  cargo:  $(cargo --version)" || echo "  cargo:  MISSING (optional if using in-browser virtual venues)"
     if [[ "$(uname -s)" == "Linux" ]]; then
@@ -28,6 +34,47 @@ setup:
 livekit-up:
     #!/usr/bin/env bash
     set -euo pipefail
+    if curl -fsS http://127.0.0.1:7880 >/dev/null 2>&1; then
+      echo "==> LiveKit SFU already running on http://127.0.0.1:7880"
+      exit 0
+    fi
+
+    if ! command -v docker >/dev/null 2>&1; then
+      echo "error: Docker is not installed (required to run the local LiveKit SFU container)." >&2
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        echo "  Install Docker Desktop (https://www.docker.com/products/docker-desktop/), OrbStack, or Colima:" >&2
+        echo "    brew install --cask orbstack" >&2
+        echo "    # or: brew install colima docker docker-compose && colima start" >&2
+        echo "  Alternative without Docker: run 'brew install livekit && livekit-server --dev' in another terminal." >&2
+      else
+        echo "  Install Docker Engine + Compose plugin: https://docs.docker.com/engine/install/" >&2
+        echo "  Alternative without Docker: run 'livekit-server --dev' on http://127.0.0.1:7880." >&2
+      fi
+      exit 1
+    fi
+
+    if ! docker compose version >/dev/null 2>&1; then
+      echo "error: 'docker compose' (Compose v2 plugin) is not installed." >&2
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        echo "  Install via Docker Desktop / OrbStack, or run: brew install docker-compose" >&2
+      else
+        echo "  Install the docker-compose-plugin package for your distribution." >&2
+      fi
+      exit 1
+    fi
+
+    if ! docker info >/dev/null 2>&1; then
+      echo "error: Cannot connect to the Docker daemon." >&2
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        echo "  Start Docker Desktop, OrbStack, or Colima ('colima start') and try again." >&2
+        echo "  If your runtime is already running, check 'docker context ls' or unset a stale DOCKER_HOST." >&2
+        echo "  Alternative without Docker: run 'brew install livekit && livekit-server --dev' in another terminal." >&2
+      else
+        echo "  Start the Docker service (e.g. 'sudo systemctl start docker') and verify access to /var/run/docker.sock." >&2
+      fi
+      exit 1
+    fi
+
     docker compose -f deploy/docker-compose.dev.yml up -d
     printf "Waiting for LiveKit SFU on http://127.0.0.1:7880"
     for _ in $(seq 1 30); do
@@ -42,10 +89,22 @@ livekit-up:
 
 # Stop local LiveKit SFU container
 livekit-down:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v docker >/dev/null 2>&1; then
+      echo "error: Docker is not installed." >&2
+      exit 1
+    fi
     docker compose -f deploy/docker-compose.dev.yml down
 
 # Follow local LiveKit SFU logs
 livekit-logs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v docker >/dev/null 2>&1; then
+      echo "error: Docker is not installed." >&2
+      exit 1
+    fi
     docker compose -f deploy/docker-compose.dev.yml logs -f
 
 # Fast dev mode: LiveKit SFU + Hono server + Vite HMR (use the in-browser Virtual Venues panel)
@@ -67,6 +126,22 @@ dev:
       done
       wait 2>/dev/null || true
     }
+    wait_any() {
+      if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+        wait -n "$@"
+      else
+        while true; do
+          for pid in "$@"; do
+            stat="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ -z "$stat" || "$stat" == Z* ]]; then
+              wait "$pid" || return $?
+              return 0
+            fi
+          done
+          sleep 0.5
+        done
+      fi
+    }
     trap cleanup EXIT INT TERM
 
     (cd server && exec npm run dev) > >(sed -u 's/^/[server] /') 2>&1 &
@@ -79,7 +154,7 @@ dev:
     echo "==> Control:   http://127.0.0.1:3000"
     echo "==> Press Ctrl+C to stop server & web (LiveKit stays running; stop via 'just livekit-down')"
     echo ""
-    wait -n "${pids[@]}"
+    wait_any "${pids[@]}"
 
 # Full dev mode: LiveKit + server + web + headless Rust virtual venues (venue-a & venue-b)
 dev-full:
@@ -101,6 +176,22 @@ dev-full:
         kill -TERM "$pid" 2>/dev/null || true
       done
       wait 2>/dev/null || true
+    }
+    wait_any() {
+      if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+        wait -n "$@"
+      else
+        while true; do
+          for pid in "$@"; do
+            stat="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ -z "$stat" || "$stat" == Z* ]]; then
+              wait "$pid" || return $?
+              return 0
+            fi
+          done
+          sleep 0.5
+        done
+      fi
     }
     trap cleanup EXIT INT TERM
 
@@ -130,7 +221,7 @@ dev-full:
     echo "==> Headless Rust virtual venues connected: venue-a, venue-b"
     echo "==> Press Ctrl+C to stop all processes"
     echo ""
-    wait -n "${pids[@]}"
+    wait_any "${pids[@]}"
 
 # Run headless Rust virtual venues (venue-a & venue-b) against an already-running dev server
 venues:
@@ -149,6 +240,22 @@ venues:
       done
       wait 2>/dev/null || true
     }
+    wait_any() {
+      if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+        wait -n "$@"
+      else
+        while true; do
+          for pid in "$@"; do
+            stat="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ -z "$stat" || "$stat" == Z* ]]; then
+              wait "$pid" || return $?
+              return 0
+            fi
+          done
+          sleep 0.5
+        done
+      fi
+    }
     trap cleanup EXIT INT TERM
 
     BIN="client/target/debug/conf-client"
@@ -158,7 +265,7 @@ venues:
     pids+=($!)
 
     echo "==> Running headless Rust virtual venues (venue-a, venue-b). Press Ctrl+C to stop."
-    wait -n "${pids[@]}"
+    wait_any "${pids[@]}"
 
 # Run a single headless Rust virtual venue (mode: venue-a, venue-b, or obs-bridge)
 venue mode="venue-a" *args="":

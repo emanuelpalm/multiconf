@@ -232,6 +232,7 @@ pub struct EchoGuard {
 }
 
 impl EchoGuard {
+    #[cfg(test)]
     pub fn new(unmute_guard_ms: u64) -> Self {
         Self {
             mic_muted: false,
