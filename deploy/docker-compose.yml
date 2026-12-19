@@ -12,7 +12,7 @@ services:
       retries: 5
 
   livekit:
-    image: livekit/livekit-server:latest
+    image: livekit/livekit-server:v1.13.4
     container_name: conf-livekit
     restart: unless-stopped
     network_mode: host
@@ -20,30 +20,58 @@ services:
       redis:
         condition: service_healthy
     environment:
-      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
-      TURN_DOMAIN: "${TURN_DOMAIN}"
-    volumes:
-      - ./livekit.yaml:/etc/livekit.yaml:ro
-    command: ["--config", "/etc/livekit.yaml"]
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?LIVEKIT_API_KEY is required}: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required}"
+      LIVEKIT_CONFIG: |
+        port: 7880
+        bind_addresses:
+          - ""
+        rtc:
+          use_external_ip: true
+          tcp_port: 7881
+          port_range_start: 50000
+          port_range_end: 60000
+        redis:
+          address: 127.0.0.1:6379
+        turn:
+          enabled: true
+          domain: ${TURN_DOMAIN:?TURN_DOMAIN is required}
+          tls_port: 5349
+          udp_port: 3478
+          external_tls: true
+        logging:
+          level: info
+          json: false
 
   caddy:
-    image: livekit/caddyl4:latest
+    image: livekit/caddyl4:v2.11.3
     container_name: conf-caddy
     restart: unless-stopped
     network_mode: host
     depends_on:
-      - livekit
-      - control-server
+      livekit:
+        condition: service_started
+      control-server:
+        condition: service_healthy
     environment:
-      APP_DOMAIN: "${APP_DOMAIN}"
-      LK_DOMAIN: "${LK_DOMAIN}"
-      TURN_DOMAIN: "${TURN_DOMAIN}"
-      ACME_EMAIL: "${ACME_EMAIL}"
+      APP_DOMAIN: "${APP_DOMAIN:?APP_DOMAIN is required}"
+      LK_DOMAIN: "${LK_DOMAIN:?LK_DOMAIN is required}"
+      TURN_DOMAIN: "${TURN_DOMAIN:?TURN_DOMAIN is required}"
+      ACME_EMAIL: "${ACME_EMAIL:?ACME_EMAIL is required}"
     volumes:
-      - ./caddy.yaml:/etc/caddy/caddy.yaml:ro
+      - ./caddy.yaml:/etc/caddy/caddy.yaml.tmpl:ro
       - caddy_data:/data
       - caddy_config:/config
-    command: ["caddy", "run", "--config", "/etc/caddy/caddy.yaml"]
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        sed \
+          -e "s|\$${APP_DOMAIN}|$${APP_DOMAIN}|g" \
+          -e "s|\$${LK_DOMAIN}|$${LK_DOMAIN}|g" \
+          -e "s|\$${TURN_DOMAIN}|$${TURN_DOMAIN}|g" \
+          -e "s|\$${ACME_EMAIL}|$${ACME_EMAIL}|g" \
+          /etc/caddy/caddy.yaml.tmpl > /tmp/caddy.yaml
+        exec /bin/caddy run --config /tmp/caddy.yaml --adapter yaml
 
   control-server:
     build:
@@ -58,6 +86,7 @@ services:
       NODE_ENV: production
       HOST: "127.0.0.1"
       PORT: "${PORT:-3000}"
+      APP_ORIGIN: "${APP_ORIGIN:-https://${APP_DOMAIN}}"
       LIVEKIT_URL: "${LIVEKIT_URL:-http://127.0.0.1:7880}"
       PUBLIC_LIVEKIT_URL: "${PUBLIC_LIVEKIT_URL:-wss://${LK_DOMAIN}}"
       LIVEKIT_API_KEY: "${LIVEKIT_API_KEY}"

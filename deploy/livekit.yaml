@@ -1,6 +1,12 @@
+# Standalone LiveKit configuration template.
+# NOTE: LiveKit does not expand shell env vars (${...}) inside YAML files.
+# deploy/docker-compose.yml injects this config via LIVEKIT_CONFIG so
+# ${TURN_DOMAIN} is expanded by Docker Compose before LiveKit starts.
+# Keep port 7880/TCP blocked at the host firewall (only 80, 443, 3478/UDP,
+# 7881/TCP, and 50000-60000/UDP should be open externally).
 port: 7880
 bind_addresses:
-  - "127.0.0.1"
+  - ""
 
 rtc:
   use_external_ip: true
@@ -13,7 +19,7 @@ redis:
 
 turn:
   enabled: true
-  domain: ${TURN_DOMAIN}
+  domain: turn.yourdomain.com
   tls_port: 5349
   udp_port: 3478
   external_tls: true

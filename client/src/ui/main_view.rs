@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
@@ -14,14 +14,17 @@ use gpui_kit::*;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{ClientConfig, OperatingMode, VideoSourceKind};
-use crate::state::{AppState, ConnectionStatus, StatusSnapshot, UiCommand};
+use crate::state::{read_lock, write_lock, AppState, ConnectionStatus, StatusSnapshot, UiCommand};
 use crate::ui::meter::render_audio_meter;
+
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 pub struct MainView {
     app_state: Arc<AppState>,
     cmd_tx: UnboundedSender<UiCommand>,
     snapshot: StatusSnapshot,
     settings_expanded: bool,
+    pending_config_save: Option<Instant>,
 
     server_url_input: Entity<InputState>,
     api_key_input: Entity<InputState>,
@@ -34,6 +37,15 @@ pub struct MainView {
     _poll_task: Task<()>,
 }
 
+impl Drop for MainView {
+    fn drop(&mut self) {
+        if self.pending_config_save.take().is_some() {
+            let cfg = read_lock(&self.app_state.config).clone();
+            let _ = cfg.save_default();
+        }
+    }
+}
+
 impl MainView {
     pub fn new(
         app_state: Arc<AppState>,
@@ -41,7 +53,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_cfg = app_state.config.read().unwrap().clone();
+        let initial_cfg = read_lock(&app_state.config).clone();
         let snapshot = app_state.snapshot();
         let settings_expanded = initial_cfg.api_key.trim().is_empty();
 
@@ -105,6 +117,7 @@ impl MainView {
         }
 
         // 20 Hz polling timer reading lock-free atomics & snapshots from background threads
+        // and flushing debounced config saves off the UI thread.
         let poll_state = Arc::clone(&app_state);
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
@@ -112,12 +125,26 @@ impl MainView {
                     .timer(Duration::from_millis(50))
                     .await;
                 let snap = poll_state.snapshot();
+                let mut cfg_to_save: Option<ClientConfig> = None;
                 let updated = this.update(cx, |view, cx| {
                     view.snapshot = snap;
+                    if let Some(dirty_at) = view.pending_config_save {
+                        if dirty_at.elapsed() >= CONFIG_SAVE_DEBOUNCE {
+                            view.pending_config_save = None;
+                            cfg_to_save = Some(read_lock(&view.app_state.config).clone());
+                        }
+                    }
                     cx.notify();
                 });
                 if updated.is_err() {
                     break;
+                }
+                if let Some(cfg) = cfg_to_save {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = cfg.save_default();
+                        })
+                        .detach();
                 }
             }
         });
@@ -127,6 +154,7 @@ impl MainView {
             cmd_tx,
             snapshot,
             settings_expanded,
+            pending_config_save: None,
             server_url_input,
             api_key_input,
             ndi_out_input,
@@ -138,14 +166,25 @@ impl MainView {
         }
     }
 
-    fn mutate_config(&self, f: impl FnOnce(&mut ClientConfig)) {
+    fn mutate_config(&mut self, f: impl FnOnce(&mut ClientConfig)) {
         let updated = {
-            let mut guard = self.app_state.config.write().unwrap();
+            let mut guard = write_lock(&self.app_state.config);
             f(&mut guard);
             guard.clone()
         };
-        let _ = updated.save_default();
+        self.pending_config_save = Some(Instant::now());
         let _ = self.cmd_tx.send(UiCommand::UpdateConfig(updated));
+    }
+
+    fn flush_config_save(&mut self, cx: &mut Context<Self>) {
+        if self.pending_config_save.take().is_some() {
+            let cfg = read_lock(&self.app_state.config).clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = cfg.save_default();
+                })
+                .detach();
+        }
     }
 
     fn is_connected_or_connecting(&self) -> bool {
@@ -170,8 +209,13 @@ impl MainView {
                 ),
             ),
             mode => {
-                let my_id = mode.venue_id().unwrap_or("venue-a");
-                let other_id = mode.other_venue_id().unwrap_or("venue-b");
+                let my_id = self
+                    .snapshot
+                    .active_venue_id
+                    .as_deref()
+                    .or_else(|| mode.venue_id())
+                    .unwrap_or("venue-a");
+                let other_id = mode.other_venue_id().unwrap_or("other venues");
                 if self.snapshot.local_blackout {
                     (
                         rgb(0x27272a),
@@ -245,14 +289,14 @@ impl MainView {
         &self,
         id: &'static str,
         current: &str,
+        empty_label: &'static str,
+        allow_reset_to_empty: bool,
         options: Vec<String>,
-        on_pick: impl Fn(String, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+        on_pick: impl Fn(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
-        let display = if current.is_empty() {
-            options
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "System default".to_string())
+        let display = if current.trim().is_empty() {
+            empty_label.to_string()
         } else {
             current.to_string()
         };
@@ -283,22 +327,24 @@ impl MainView {
                     .xsmall()
                     .outline()
                     .label("Cycle")
-                    .on_click(move |_, window, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if opts_clone.is_empty() {
                             return;
                         }
-                        let idx = opts_clone
-                            .iter()
-                            .position(|s| s == &current_owned)
-                            .map(|i| (i + 1) % opts_clone.len())
-                            .unwrap_or(0);
-                        on_pick(opts_clone[idx].clone(), window, cx);
-                    }),
+                        let next = match opts_clone.iter().position(|s| s == &current_owned) {
+                            Some(i) if i + 1 < opts_clone.len() => opts_clone[i + 1].clone(),
+                            Some(_) if allow_reset_to_empty => String::new(),
+                            Some(_) => opts_clone[0].clone(),
+                            None => opts_clone[0].clone(),
+                        };
+                        on_pick(this, next, window, cx);
+                        cx.notify();
+                    })),
             )
     }
 
     fn render_connection_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cfg = self.app_state.config.read().unwrap().clone();
+        let cfg = read_lock(&self.app_state.config).clone();
         let expanded = self.settings_expanded;
         let is_active = self.is_connected_or_connecting();
 
@@ -334,6 +380,20 @@ impl MainView {
                             })),
                     ),
             )
+            .when(self.snapshot.reconnect_required && is_active, |el| {
+                el.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(rgb(0x451a03))
+                        .border_1()
+                        .border_color(rgb(0xd97706))
+                        .text_xs()
+                        .text_color(rgb(0xfde68a))
+                        .child("Connection settings changed — click Disconnect then Connect to apply."),
+                )
+            })
             .when(expanded, |el| {
                 el.child(
                     div()
@@ -351,25 +411,29 @@ impl MainView {
                                     div()
                                         .flex()
                                         .gap_1p5()
-                                        .children([
-                                            OperatingMode::VenueA,
-                                            OperatingMode::VenueB,
-                                            OperatingMode::ObsBridge,
-                                        ].into_iter().map(|mode| {
-                                            let selected = cfg.mode == mode;
-                                            let btn = Button::new(mode.as_str())
-                                                .small()
-                                                .label(mode.display_name());
-                                            let btn = if selected {
-                                                btn.primary()
-                                            } else {
-                                                btn.outline()
-                                            };
-                                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.mutate_config(|c| c.mode = mode);
-                                                cx.notify();
-                                            }))
-                                        })),
+                                        .children(
+                                            [
+                                                OperatingMode::VenueA,
+                                                OperatingMode::VenueB,
+                                                OperatingMode::ObsBridge,
+                                            ]
+                                            .into_iter()
+                                            .map(|mode| {
+                                                let selected = cfg.mode == mode;
+                                                let btn = Button::new(mode.as_str())
+                                                    .small()
+                                                    .label(mode.display_name());
+                                                let btn = if selected {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.outline()
+                                                };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.mutate_config(|c| c.mode = mode);
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        ),
                                 ),
                         )
                         .child(
@@ -411,6 +475,7 @@ impl MainView {
                             .small()
                             .label("Disconnect")
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.flush_config_save(cx);
                                 let _ = this.cmd_tx.send(UiCommand::Disconnect);
                                 cx.notify();
                             }))
@@ -421,6 +486,7 @@ impl MainView {
                             .label("Connect")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings_expanded = false;
+                                this.flush_config_save(cx);
                                 let _ = this.cmd_tx.send(UiCommand::Connect);
                                 cx.notify();
                             }))
@@ -443,17 +509,12 @@ impl MainView {
     }
 
     fn render_venue_inputs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cfg = self.app_state.config.read().unwrap().clone();
+        let cfg = read_lock(&self.app_state.config).clone();
         let mic_badge = if self.snapshot.mic_auto_muted {
             Some("AUTO-MUTED")
         } else {
             None
         };
-
-        let tx_cam = self.cmd_tx.clone();
-        let app_cam = Arc::clone(&self.app_state);
-        let tx_audio_in = self.cmd_tx.clone();
-        let app_audio_in = Arc::clone(&self.app_state);
 
         div()
             .flex()
@@ -491,47 +552,53 @@ impl MainView {
                 div()
                     .flex()
                     .gap_1p5()
-                    .children([
-                        VideoSourceKind::Ndi,
-                        VideoSourceKind::OsCamera,
-                        VideoSourceKind::TestPattern,
-                    ].into_iter().map(|kind| {
-                        let active = cfg.video_source_kind == kind;
-                        let btn = Button::new(format!("src-{}", kind.display_name()))
-                            .xsmall()
-                            .label(kind.display_name());
-                        let btn = if active { btn.primary() } else { btn.outline() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            this.mutate_config(|c| c.video_source_kind = kind);
-                            let name = this
-                                .app_state
-                                .config
-                                .read()
-                                .unwrap()
-                                .ndi_input_name
-                                .clone();
-                            let _ = this
-                                .cmd_tx
-                                .send(UiCommand::SetVideoSource { kind, name });
-                            cx.notify();
-                        }))
-                    })),
+                    .children(
+                        [
+                            VideoSourceKind::Ndi,
+                            VideoSourceKind::OsCamera,
+                            VideoSourceKind::TestPattern,
+                        ]
+                        .into_iter()
+                        .map(|kind| {
+                            let active = cfg.video_source_kind == kind;
+                            let btn = Button::new(format!("src-{}", kind.display_name()))
+                                .xsmall()
+                                .label(kind.display_name());
+                            let btn = if active { btn.primary() } else { btn.outline() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.mutate_config(|c| c.video_source_kind = kind);
+                                let name = {
+                                    let c = read_lock(&this.app_state.config);
+                                    match kind {
+                                        VideoSourceKind::Ndi => c.ndi_input_name.clone(),
+                                        VideoSourceKind::OsCamera => c.camera_device_name.clone(),
+                                        VideoSourceKind::TestPattern => String::new(),
+                                    }
+                                };
+                                let _ = this
+                                    .cmd_tx
+                                    .send(UiCommand::SetVideoSource { kind, name });
+                                cx.notify();
+                            }))
+                        }),
+                    ),
             )
             .when(cfg.video_source_kind == VideoSourceKind::Ndi, |el| {
-                let app_ndi = Arc::clone(&self.app_state);
-                let tx_ndi = self.cmd_tx.clone();
                 el.child(Input::new(&self.ndi_in_input))
                     .when(!self.snapshot.ndi_sources.is_empty(), |inner| {
                         inner.child(self.render_cycle_picker(
                             "cycle-ndi-in",
                             &cfg.ndi_input_name,
+                            "Select NDI source...",
+                            false,
                             self.snapshot.ndi_sources.clone(),
-                            move |picked, _, _| {
-                                let mut c = app_ndi.config.read().unwrap().clone();
-                                c.ndi_input_name = picked.clone();
-                                *app_ndi.config.write().unwrap() = c.clone();
-                                let _ = c.save_default();
-                                let _ = tx_ndi.send(UiCommand::SetVideoSource {
+                            cx,
+                            |this, picked, window, cx| {
+                                this.mutate_config(|c| c.ndi_input_name = picked.clone());
+                                this.ndi_in_input.update(cx, |input, cx| {
+                                    input.set_value(picked.clone(), window, cx);
+                                });
+                                let _ = this.cmd_tx.send(UiCommand::SetVideoSource {
                                     kind: VideoSourceKind::Ndi,
                                     name: picked,
                                 });
@@ -543,13 +610,13 @@ impl MainView {
                 el.child(self.render_cycle_picker(
                     "cycle-cam",
                     &cfg.camera_device_name,
+                    "System default camera",
+                    true,
                     self.snapshot.camera_devices.clone(),
-                    move |picked, _, _| {
-                        let mut c = app_cam.config.read().unwrap().clone();
-                        c.camera_device_name = picked.clone();
-                        *app_cam.config.write().unwrap() = c.clone();
-                        let _ = c.save_default();
-                        let _ = tx_cam.send(UiCommand::SetVideoSource {
+                    cx,
+                    |this, picked, _, _| {
+                        this.mutate_config(|c| c.camera_device_name = picked.clone());
+                        let _ = this.cmd_tx.send(UiCommand::SetVideoSource {
                             kind: VideoSourceKind::OsCamera,
                             name: picked,
                         });
@@ -581,6 +648,20 @@ impl MainView {
                         .child(warn_msg),
                 )
             })
+            .when_some(self.snapshot.audio_warning.clone(), |el, warn_msg| {
+                el.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(rgb(0x451a03))
+                        .border_1()
+                        .border_color(rgb(0xd97706))
+                        .text_xs()
+                        .text_color(rgb(0xfde68a))
+                        .child(warn_msg),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -590,13 +671,12 @@ impl MainView {
                     .child(self.render_cycle_picker(
                         "cycle-audio-in",
                         &cfg.audio_input_device,
+                        "System default",
+                        true,
                         self.snapshot.audio_inputs.clone(),
-                        move |picked, _, _| {
-                            let mut c = app_audio_in.config.read().unwrap().clone();
-                            c.audio_input_device = picked;
-                            *app_audio_in.config.write().unwrap() = c.clone();
-                            let _ = c.save_default();
-                            let _ = tx_audio_in.send(UiCommand::UpdateConfig(c));
+                        cx,
+                        |this, picked, _, _| {
+                            this.mutate_config(|c| c.audio_input_device = picked);
                         },
                     )),
             )
@@ -653,10 +733,8 @@ impl MainView {
     }
 
     fn render_venue_outputs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cfg = self.app_state.config.read().unwrap().clone();
+        let cfg = read_lock(&self.app_state.config).clone();
         let blackout = self.snapshot.local_blackout;
-        let app_audio_out = Arc::clone(&self.app_state);
-        let tx_audio_out = self.cmd_tx.clone();
 
         div()
             .flex()
@@ -691,13 +769,12 @@ impl MainView {
                     .child(self.render_cycle_picker(
                         "cycle-audio-out",
                         &cfg.audio_output_device,
+                        "System default",
+                        true,
                         self.snapshot.audio_outputs.clone(),
-                        move |picked, _, _| {
-                            let mut c = app_audio_out.config.read().unwrap().clone();
-                            c.audio_output_device = picked;
-                            *app_audio_out.config.write().unwrap() = c.clone();
-                            let _ = c.save_default();
-                            let _ = tx_audio_out.send(UiCommand::UpdateConfig(c));
+                        cx,
+                        |this, picked, _, _| {
+                            this.mutate_config(|c| c.audio_output_device = picked);
                         },
                     )),
             )
@@ -875,12 +952,9 @@ impl Render for MainView {
             ConnectionStatus::Disconnected => rgb(0x71717a),
             ConnectionStatus::Error(_) => rgb(0xf43f5e),
         };
-        let dashboard_url = self
-            .app_state
-            .config
-            .read()
-            .unwrap()
+        let dashboard_url = read_lock(&self.app_state.config)
             .server_url
+            .trim()
             .trim_end_matches('/')
             .to_string();
 
@@ -890,8 +964,19 @@ impl Render for MainView {
                 self.snapshot.obs_fps_a, self.snapshot.obs_fps_b
             )
         } else {
-            format!("TX: {:.1} fps | 720p30 VP8/Simulcast", self.snapshot.outgoing_fps)
+            format!(
+                "TX: {:.1} fps | 720p30 {}/Simulcast",
+                self.snapshot.outgoing_fps,
+                self.snapshot.video_codec.display_name()
+            )
         };
+
+        let mode_badge = self
+            .snapshot
+            .active_venue_id
+            .clone()
+            .filter(|id| Some(id.as_str()) != self.snapshot.mode.venue_id())
+            .unwrap_or_else(|| self.snapshot.mode.display_name().to_string());
 
         div()
             .flex()
@@ -901,9 +986,10 @@ impl Render for MainView {
             .gap_3()
             .bg(rgb(0x09090b))
             .text_color(rgb(0xf4f4f5))
-            // Header
+            // Header (pinned)
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -927,7 +1013,7 @@ impl Render for MainView {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xe4e4e7))
-                                    .child(self.snapshot.mode.display_name()),
+                                    .child(mode_badge),
                             ),
                     )
                     .child(
@@ -945,18 +1031,30 @@ impl Render for MainView {
                             .child(div().text_xs().text_color(rgb(0xd4d4d8)).child(conn_label)),
                     ),
             )
-            .child(self.render_status_banner())
-            .child(self.render_connection_section(cx))
-            .when(self.snapshot.mode != OperatingMode::ObsBridge, |el| {
-                el.child(self.render_venue_inputs(cx))
-                    .child(self.render_venue_outputs(cx))
-            })
-            .when(self.snapshot.mode == OperatingMode::ObsBridge, |el| {
-                el.child(self.render_obs_outputs())
-            })
-            // Footer
+            // Scrollable body so expanding settings never clips Local Blackout or meters
             .child(
                 div()
+                    .id("main-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.render_status_banner())
+                    .child(self.render_connection_section(cx))
+                    .when(self.snapshot.mode != OperatingMode::ObsBridge, |el| {
+                        el.child(self.render_venue_inputs(cx))
+                            .child(self.render_venue_outputs(cx))
+                    })
+                    .when(self.snapshot.mode == OperatingMode::ObsBridge, |el| {
+                        el.child(self.render_obs_outputs())
+                    }),
+            )
+            // Footer (pinned)
+            .child(
+                div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -975,7 +1073,11 @@ impl Render for MainView {
                             .outline()
                             .label("Open Web Control")
                             .on_click(move |_, _, _| {
-                                let _ = open::that(&dashboard_url);
+                                if dashboard_url.starts_with("http://")
+                                    || dashboard_url.starts_with("https://")
+                                {
+                                    let _ = open::that(&dashboard_url);
+                                }
                             }),
                     ),
             )

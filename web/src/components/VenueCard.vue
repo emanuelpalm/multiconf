@@ -28,8 +28,10 @@ const audioEl = ref<HTMLAudioElement | null>(null);
 const monitoring = ref(false);
 
 const audioMediaStreamTrack = computed(() => props.venue.audioMediaStreamTrack);
-const { rmsDb, peakDb, rmsNormalized, peakNormalized } = useAudioMeter(
+const audioMutedRef = computed(() => props.venue.audioMuted);
+const { peakDb, rmsNormalized, peakNormalized } = useAudioMeter(
   toRef(() => audioMediaStreamTrack.value),
+  toRef(() => audioMutedRef.value),
 );
 
 const label = computed(() =>
@@ -56,9 +58,11 @@ function isSegmentLit(indexFromBottom: number): boolean {
   return rmsNormalized.value > threshold && !props.venue.audioMuted;
 }
 
-const peakPositionPct = computed(() => {
+const peakPositionStyle = computed(() => {
   if (props.venue.audioMuted || peakNormalized.value <= 0.01) return null;
-  return `${Math.min(100, peakNormalized.value * 100)}%`;
+  const pct = Math.min(1, Math.max(0, peakNormalized.value));
+  // Keep the 2px peak marker flush inside the meter container even at 0 dBFS.
+  return { bottom: `calc(${(pct * 100).toFixed(2)}% - ${(pct * 2).toFixed(2)}px)` };
 });
 
 let attachedVideoTrack: VenueMedia["videoTrack"] = null;
@@ -103,15 +107,19 @@ watch(
   [() => props.venue.audioTrack, audioEl, monitoring],
   ([track, el, isMon]) => {
     if (!el) return;
+    // Set muted state BEFORE attaching so track.attach() cannot produce an
+    // unmuted blip or trigger an autoplay block when monitoring is off.
+    el.muted = !isMon;
     if (track !== attachedAudioTrack) {
       detachAudio();
       if (track) {
         track.attach(el);
         attachedAudioTrack = track;
+        // Keep the muted element playing so Chromium's WebRTC audio pipeline
+        // feeds live samples to the Web Audio AnalyserNode.
+        void el.play().catch(() => {});
       }
-    }
-    el.muted = !isMon;
-    if (isMon) {
+    } else if (isMon && track) {
       void el.play().catch(() => {});
     }
   },
@@ -140,8 +148,8 @@ onBeforeUnmount(() => {
     role="button"
     :tabindex="canControl ? 0 : -1"
     @click="onCardClick"
-    @keydown.enter.prevent="onCardClick"
-    @keydown.space.prevent="onCardClick"
+    @keydown.enter.self.prevent="onCardClick"
+    @keydown.space.self.prevent="onCardClick"
     class="group relative flex flex-col overflow-hidden rounded-2xl border transition-all duration-150"
     :class="[
       isActive
@@ -239,6 +247,8 @@ onBeforeUnmount(() => {
         <button
           type="button"
           @click="toggleMonitor"
+          @keydown.enter.stop
+          @keydown.space.stop
           :title="monitoring ? 'Mute local cue monitor' : 'Listen via local cue monitor'"
           class="absolute bottom-2 right-2 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium backdrop-blur transition"
           :class="
@@ -252,7 +262,7 @@ onBeforeUnmount(() => {
           {{ monitoring ? "Cue On" : "Cue Off" }}
         </button>
 
-        <audio ref="audioEl" autoplay class="hidden" />
+        <audio ref="audioEl" autoplay muted class="hidden" />
       </div>
 
       <!-- Vertical dBFS VU meter -->
@@ -270,13 +280,13 @@ onBeforeUnmount(() => {
             ]"
           />
           <div
-            v-if="peakPositionPct"
+            v-if="peakPositionStyle"
             class="pointer-events-none absolute inset-x-[2px] h-[2px] bg-white shadow-[0_0_4px_rgba(255,255,255,0.85)]"
-            :style="{ bottom: peakPositionPct }"
+            :style="peakPositionStyle"
           />
         </div>
         <span class="tabular-nums font-mono text-[9px] text-zinc-400">
-          {{ venue.audioMuted || rmsDb <= -59 ? "-∞" : `${Math.round(peakDb)}` }}
+          {{ venue.audioMuted || peakDb <= -59 ? "-∞" : `${Math.round(peakDb)}` }}
         </span>
       </div>
     </div>

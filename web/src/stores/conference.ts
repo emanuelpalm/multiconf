@@ -68,6 +68,9 @@ export const useConferenceStore = defineStore("conference", () => {
 
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let manualDisconnect = false;
+  let connectGeneration = 0;
+  let reconnectScheduledForGen = -1;
+  let tokenAbortController: AbortController | null = null;
 
   const isOrchestrator = computed(() => role.value === "orchestrator");
 
@@ -117,6 +120,7 @@ export const useConferenceStore = defineStore("conference", () => {
   function syncParticipant(participant: RemoteParticipant) {
     if (!venues.value.includes(participant.identity)) return;
     const entry = ensureVenueEntry(participant.identity);
+    const prevVideoTrack = entry.videoTrack;
     entry.connected = true;
 
     let foundVideo: RemoteTrack | null = null;
@@ -128,8 +132,10 @@ export const useConferenceStore = defineStore("conference", () => {
       if (pub.kind === Track.Kind.Video) {
         videoMuted = pub.isMuted;
         if (pub.track) {
-          pub.setVideoQuality(VideoQuality.LOW);
           foundVideo = markRaw(pub.track);
+          if (foundVideo !== prevVideoTrack) {
+            pub.setVideoQuality(VideoQuality.LOW);
+          }
         }
       } else if (pub.kind === Track.Kind.Audio) {
         audioMuted = pub.isMuted;
@@ -146,6 +152,21 @@ export const useConferenceStore = defineStore("conference", () => {
       : null;
     entry.audioMuted = audioMuted;
     entry.videoMuted = videoMuted;
+  }
+
+  function reconcileParticipants(room: Room) {
+    const activeIds = new Set<string>();
+    room.remoteParticipants.forEach((p) => {
+      if (venues.value.includes(p.identity)) {
+        activeIds.add(p.identity);
+        syncParticipant(p);
+      }
+    });
+    for (const id of venues.value) {
+      if (!activeIds.has(id)) {
+        venueMediaMap.value[id] = createEmptyVenue(id);
+      }
+    }
   }
 
   function clearParticipant(participantIdentity: string) {
@@ -168,16 +189,38 @@ export const useConferenceStore = defineStore("conference", () => {
     }
   }
 
-  function scheduleReconnect() {
-    if (manualDisconnect || !authenticated.value) return;
+  function scheduleReconnect(forGeneration: number) {
+    if (
+      manualDisconnect ||
+      !authenticated.value ||
+      forGeneration !== connectGeneration ||
+      reconnectScheduledForGen === forGeneration
+    ) {
+      return;
+    }
+    reconnectScheduledForGen = forGeneration;
     clearReconnectTimer();
     const idx = Math.min(reconnectAttempt.value, BACKOFF_STEPS_MS.length - 1);
     const delay = BACKOFF_STEPS_MS[idx];
     reconnectAttempt.value += 1;
     reconnecting.value = true;
     reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
       void connectLiveKit();
     }, delay);
+  }
+
+  async function handleSessionExpired() {
+    connectGeneration += 1;
+    tokenAbortController?.abort();
+    tokenAbortController = null;
+    clearReconnectTimer();
+    await disconnectLiveKit();
+    authenticated.value = false;
+    role.value = null;
+    controlError.value = null;
+    loginError.value = "Session expired — please sign in again";
+    resetAllVenues();
   }
 
   async function checkSession() {
@@ -193,7 +236,10 @@ export const useConferenceStore = defineStore("conference", () => {
       authenticated.value = Boolean(data.authenticated);
       role.value = data.role ?? null;
       if (authenticated.value) {
-        await connectLiveKit();
+        manualDisconnect = false;
+        // Connect in background so the dashboard renders immediately instead of
+        // blocking on LiveKit network timeouts.
+        void connectLiveKit();
       }
     } catch {
       authenticated.value = false;
@@ -221,7 +267,8 @@ export const useConferenceStore = defineStore("conference", () => {
       authenticated.value = true;
       role.value = data.role;
       manualDisconnect = false;
-      await connectLiveKit();
+      reconnectAttempt.value = 0;
+      void connectLiveKit();
       return true;
     } catch {
       loginError.value = "Unable to reach control server";
@@ -231,6 +278,9 @@ export const useConferenceStore = defineStore("conference", () => {
 
   async function logout() {
     manualDisconnect = true;
+    connectGeneration += 1;
+    tokenAbortController?.abort();
+    tokenAbortController = null;
     clearReconnectTimer();
     await disconnectLiveKit();
     await fetch("/api/auth/logout", {
@@ -240,6 +290,8 @@ export const useConferenceStore = defineStore("conference", () => {
     authenticated.value = false;
     role.value = null;
     controlError.value = null;
+    loginError.value = null;
+    reconnectAttempt.value = 0;
     resetAllVenues();
   }
 
@@ -255,33 +307,46 @@ export const useConferenceStore = defineStore("conference", () => {
   }
 
   async function connectLiveKit() {
-    if (!authenticated.value) return;
+    if (!authenticated.value || manualDisconnect) return;
+    const gen = ++connectGeneration;
     clearReconnectTimer();
+    tokenAbortController?.abort();
+    tokenAbortController = new AbortController();
+    const { signal } = tokenAbortController;
+
     await disconnectLiveKit();
-    manualDisconnect = false;
+    if (gen !== connectGeneration || manualDisconnect || !authenticated.value) return;
+
+    connectionState.value = ConnectionState.Connecting;
 
     let tokenData: TokenResponse;
     try {
       const res = await fetch("/api/token", {
         method: "POST",
         credentials: "same-origin",
+        signal,
       });
+      if (gen !== connectGeneration || manualDisconnect || !authenticated.value) return;
       if (res.status === 401) {
-        authenticated.value = false;
-        role.value = null;
+        await handleSessionExpired();
         return;
       }
       if (!res.ok) {
+        connectionState.value = ConnectionState.Disconnected;
         controlError.value = "Failed to acquire conference token — retrying...";
-        scheduleReconnect();
+        scheduleReconnect(gen);
         return;
       }
       tokenData = (await res.json()) as TokenResponse;
     } catch {
+      if (gen !== connectGeneration || manualDisconnect || !authenticated.value) return;
+      connectionState.value = ConnectionState.Disconnected;
       controlError.value = "Control server unreachable — retrying...";
-      scheduleReconnect();
+      scheduleReconnect(gen);
       return;
     }
+
+    if (gen !== connectGeneration || manualDisconnect || !authenticated.value) return;
 
     roomName.value = tokenData.roomName;
     identity.value = tokenData.identity;
@@ -298,37 +363,44 @@ export const useConferenceStore = defineStore("conference", () => {
     );
 
     room.on(RoomEvent.RoomMetadataChanged, (metadata) => {
+      if (gen !== connectGeneration) return;
       parseRoomMetadata(metadata);
     });
 
     room.on(RoomEvent.ConnectionStateChanged, (state) => {
+      if (gen !== connectGeneration) return;
       connectionState.value = state;
     });
 
     room.on(RoomEvent.Reconnecting, () => {
+      if (gen !== connectGeneration) return;
       reconnecting.value = true;
     });
 
     room.on(RoomEvent.Reconnected, () => {
+      if (gen !== connectGeneration) return;
       reconnecting.value = false;
       reconnectAttempt.value = 0;
       controlError.value = null;
       parseRoomMetadata(room.metadata);
-      room.remoteParticipants.forEach((p) => syncParticipant(p));
+      reconcileParticipants(room);
     });
 
     room.on(RoomEvent.Disconnected, () => {
+      if (gen !== connectGeneration) return;
       resetAllVenues();
       if (!manualDisconnect) {
-        scheduleReconnect();
+        scheduleReconnect(gen);
       }
     });
 
     room.on(RoomEvent.ParticipantConnected, (participant) => {
+      if (gen !== connectGeneration) return;
       syncParticipant(participant);
     });
 
     room.on(RoomEvent.ParticipantDisconnected, (participant) => {
+      if (gen !== connectGeneration) return;
       clearParticipant(participant.identity);
     });
 
@@ -339,6 +411,7 @@ export const useConferenceStore = defineStore("conference", () => {
         publication: RemoteTrackPublication,
         participant: RemoteParticipant,
       ) => {
+        if (gen !== connectGeneration) return;
         if (publication.kind === Track.Kind.Video) {
           publication.setVideoQuality(VideoQuality.LOW);
         }
@@ -349,17 +422,20 @@ export const useConferenceStore = defineStore("conference", () => {
     room.on(
       RoomEvent.TrackUnsubscribed,
       (_track, _publication, participant) => {
+        if (gen !== connectGeneration) return;
         syncParticipant(participant);
       },
     );
 
     room.on(RoomEvent.TrackMuted, (_publication, participant) => {
+      if (gen !== connectGeneration) return;
       if (participant.identity !== room.localParticipant.identity) {
         syncParticipant(participant as RemoteParticipant);
       }
     });
 
     room.on(RoomEvent.TrackUnmuted, (_publication, participant) => {
+      if (gen !== connectGeneration) return;
       if (participant.identity !== room.localParticipant.identity) {
         syncParticipant(participant as RemoteParticipant);
       }
@@ -371,14 +447,23 @@ export const useConferenceStore = defineStore("conference", () => {
       await room.connect(tokenData.livekitUrl, tokenData.token, {
         autoSubscribe: true,
       });
+      if (gen !== connectGeneration || manualDisconnect || !authenticated.value) {
+        room.removeAllListeners();
+        await room.disconnect().catch(() => {});
+        if (activeRoom.value === room) {
+          activeRoom.value = null;
+        }
+        return;
+      }
       controlError.value = null;
       reconnecting.value = false;
       reconnectAttempt.value = 0;
       parseRoomMetadata(room.metadata);
-      room.remoteParticipants.forEach((p) => syncParticipant(p));
+      reconcileParticipants(room);
     } catch {
+      if (gen !== connectGeneration || manualDisconnect || !authenticated.value) return;
       controlError.value = "Unable to connect to LiveKit SFU — retrying...";
-      scheduleReconnect();
+      scheduleReconnect(gen);
     }
   }
 
@@ -396,6 +481,10 @@ export const useConferenceStore = defineStore("conference", () => {
         credentials: "same-origin",
         body: JSON.stringify(patch),
       });
+      if (res.status === 401) {
+        await handleSessionExpired();
+        return;
+      }
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         controlError.value = err.error ?? "Failed to update routing";

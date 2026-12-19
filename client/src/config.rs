@@ -182,14 +182,58 @@ impl ClientConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| {
                 format!("Failed to create config directory {}", parent.display())
             })?;
         }
-        let encoded = toml::to_string_pretty(self).context("Failed to serialize config to TOML")?;
-        fs::write(path, encoded)
-            .with_context(|| format!("Failed to write config file {}", path.display()))?;
+        let encoded =
+            toml::to_string_pretty(self).context("Failed to serialize config to TOML")?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+
+        let write_result = (|| -> Result<()> {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path).with_context(|| {
+                format!("Failed to open temporary config file {}", tmp_path.display())
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            }
+            file.write_all(encoded.as_bytes()).with_context(|| {
+                format!("Failed to write temporary config file {}", tmp_path.display())
+            })?;
+            let _ = file.sync_all();
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        fs::rename(&tmp_path, path).with_context(|| {
+            let _ = fs::remove_file(&tmp_path);
+            format!(
+                "Failed to atomically move {} to {}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
         Ok(())
     }
 
@@ -235,5 +279,34 @@ mod tests {
             Some(OperatingMode::ObsBridge)
         );
         assert_eq!(OperatingMode::parse("unknown"), None);
+    }
+
+    #[test]
+    fn save_to_is_atomic_and_restricts_unix_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "conf-bridge-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("config.toml");
+
+        let mut cfg = ClientConfig::default();
+        cfg.api_key = "super-secret-api-key".to_string();
+        cfg.save_to(&path).unwrap();
+
+        let reloaded = ClientConfig::load_from(&path).unwrap();
+        assert_eq!(reloaded.api_key, "super-secret-api-key");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

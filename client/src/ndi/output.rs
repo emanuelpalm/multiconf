@@ -4,10 +4,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use grafton_ndi::{
-    AudioFrame, FrameRate, Ndi, PictureAspectRatio, PixelFormat, ScanType, Sender,
-    SenderOptions, VideoFrame,
+    BorrowedAudioFrame, BorrowedVideoFrame, FrameRate, Ndi, PictureAspectRatio, PixelFormat,
+    ScanType, Sender, SenderOptions,
 };
-use ringbuf::traits::Consumer;
+use ringbuf::traits::{Consumer, Observer};
 use tracing::{info, warn};
 
 use crate::media::audio::AudioCons;
@@ -17,16 +17,24 @@ use crate::state::{
     FRAME_WIDTH, STALE_FRAME_TIMEOUT,
 };
 
+/// Cap embedded NDI audio ring lag to ~200 ms (6 video frames) so long events
+/// do not accumulate crystal-clock drift between remote sender and local NDI clock.
+const MAX_NDI_AUDIO_RING_SAMPLES: usize = 9_600;
+const TARGET_NDI_AUDIO_RING_SAMPLES: usize = 3_200;
+
 pub struct NdiOutputWorkerConfig {
     pub stream_name: String,
     pub frame_slot: Arc<FrameSlot>,
     pub audio_cons: Option<AudioCons>,
     pub live_gate: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Independent gate for embedded NDI audio so brief video stalls do not cut
+    /// live audio (while blackout / standby cleanly drain and output silence).
+    pub audio_gate: Arc<dyn Fn() -> bool + Send + Sync>,
     pub embed_audio: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
 }
 
-/// Spawns a dedicated 30.0 fps monotonic pacemaker thread that continuously sends
+/// Spawns a dedicated 30.0 fps NDI sender thread that continuously sends
 /// either live 1280×720 UYVY frames or a pre-allocated BT.709 black frame (keeping
 /// Magewell NDI-to-HDMI converters cleanly locked with zero "No Signal" banner),
 /// plus 1600-sample (33.33 ms @ 48 kHz) planar stereo f32 audio or silence.
@@ -39,7 +47,9 @@ pub fn spawn_ndi_output_thread(
         .name(format!("ndi-out-{name}"))
         .spawn(move || {
             let options = SenderOptions::new(&cfg.stream_name)
-                .clock_video(false) // We drive exact 33.333ms monotonic pacing
+                // Use NDI SDK's high-precision video clocking to eliminate Windows
+                // sleep-granularity jitter, with a monotonic fallback sleep below.
+                .clock_video(true)
                 .clock_audio(false);
 
             let sender = match Sender::new(&ndi, &options) {
@@ -50,10 +60,13 @@ pub fn spawn_ndi_output_thread(
                 }
             };
 
-            info!("Started NDI output sender '{}' (1280x720@30 UYVY)", cfg.stream_name);
+            info!(
+                "Started NDI output sender '{}' (1280x720@30 UYVY, zero-copy)",
+                cfg.stream_name
+            );
 
             let black_frame_bytes = default_black_uyvy_720p();
-            let mut live_scratch = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 2);
+            let expected_video_len = black_frame_bytes.len();
             let mut audio_cons = cfg.audio_cons;
             let silence_planar = vec![0.0f32; AUDIO_SAMPLES_PER_FRAME * 2];
             let mut audio_planar = vec![0.0f32; AUDIO_SAMPLES_PER_FRAME * 2];
@@ -64,35 +77,39 @@ pub fn spawn_ndi_output_thread(
             let mut next_tick = Instant::now();
 
             while !cfg.stop.load(Ordering::Relaxed) {
-                let is_live = (cfg.live_gate)()
-                    && cfg.frame_slot.copy_if_fresh(&mut live_scratch, STALE_FRAME_TIMEOUT)
-                    && live_scratch.len() == black_frame_bytes.len();
-
-                let video_bytes = if is_live {
-                    live_scratch.clone()
+                let live_frame = if (cfg.live_gate)() {
+                    cfg.frame_slot
+                        .get_if_fresh(STALE_FRAME_TIMEOUT)
+                        .filter(|buf| buf.len() == expected_video_len)
                 } else {
-                    black_frame_bytes.clone()
+                    None
                 };
 
-                match VideoFrame::builder()
-                    .resolution(FRAME_WIDTH as u32, FRAME_HEIGHT as u32)
-                    .pixel_format(PixelFormat::Uyvy)
-                    .frame_rate(frame_rate)
-                    .picture_aspect_ratio(aspect)
-                    .scan_type(ScanType::Progressive)
-                    .data(video_bytes)
-                    .build()
+                let video_slice: &[u8] = match live_frame.as_deref() {
+                    Some(buf) => buf.as_slice(),
+                    None => black_frame_bytes.as_slice(),
+                };
+
+                match BorrowedVideoFrame::builder(
+                    video_slice,
+                    FRAME_WIDTH as u32,
+                    FRAME_HEIGHT as u32,
+                    PixelFormat::Uyvy,
+                )
+                .frame_rate(frame_rate)
+                .picture_aspect_ratio(aspect)
+                .scan_type(ScanType::Progressive)
+                .build()
                 {
                     Ok(vframe) => {
                         if let Err(err) = sender.send_video(&vframe) {
                             warn!("NDI send_video error on '{}': {err}", cfg.stream_name);
                         }
                     }
-                    Err(rejected) => {
+                    Err(err) => {
                         warn!(
-                            "NDI VideoFrame build error on '{}': {}",
-                            cfg.stream_name,
-                            rejected.error()
+                            "NDI BorrowedVideoFrame build error on '{}': {err}",
+                            cfg.stream_name
                         );
                     }
                 }
@@ -100,31 +117,41 @@ pub fn spawn_ndi_output_thread(
                 // Audio packet: 1600 samples/ch @ 48 kHz planar stereo f32 (or silence)
                 let embed = cfg.embed_audio.load(Ordering::Relaxed);
                 if embed {
-                    let samples = if is_live {
+                    let audio_live = (cfg.audio_gate)();
+                    let audio_slice: &[f32] = if audio_live {
                         if let Some(cons) = audio_cons.as_mut() {
+                            if cons.occupied_len() > MAX_NDI_AUDIO_RING_SAMPLES {
+                                let to_drop = cons
+                                    .occupied_len()
+                                    .saturating_sub(TARGET_NDI_AUDIO_RING_SAMPLES);
+                                for _ in 0..to_drop {
+                                    let _ = cons.try_pop();
+                                }
+                            }
                             for i in 0..AUDIO_SAMPLES_PER_FRAME {
                                 let s = cons.try_pop().unwrap_or(0.0);
                                 audio_planar[i] = s; // Left
                                 audio_planar[AUDIO_SAMPLES_PER_FRAME + i] = s; // Right
                             }
-                            audio_planar.clone()
+                            &audio_planar
                         } else {
-                            silence_planar.clone()
+                            &silence_planar
                         }
                     } else {
-                        // Drain stale audio while in blackout
+                        // Drain stale audio while muted / in blackout
                         if let Some(cons) = audio_cons.as_mut() {
                             while cons.try_pop().is_some() {}
                         }
-                        silence_planar.clone()
+                        &silence_planar
                     };
 
-                    if let Ok(aframe) = AudioFrame::builder()
-                        .sample_rate(AUDIO_SAMPLE_RATE)
-                        .num_channels(2)
-                        .num_samples(AUDIO_SAMPLES_PER_FRAME as u32)
-                        .data(samples)
-                        .build()
+                    if let Ok(aframe) = BorrowedAudioFrame::builder(
+                        audio_slice,
+                        AUDIO_SAMPLE_RATE,
+                        2,
+                        AUDIO_SAMPLES_PER_FRAME as u32,
+                    )
+                    .build()
                     {
                         sender.send_audio(&aframe);
                     }
@@ -132,12 +159,13 @@ pub fn spawn_ndi_output_thread(
                     while cons.try_pop().is_some() {}
                 }
 
+                // Fallback pacing guard in case NDI returned early (e.g. error or unclocked).
                 next_tick += FRAME_INTERVAL;
                 let now = Instant::now();
-                if next_tick > now {
+                if next_tick > now + Duration::from_millis(2) {
                     thread::sleep(next_tick - now);
-                } else if now.duration_since(next_tick) > Duration::from_millis(200) {
-                    // Reset clock if thread stalled heavily
+                } else if now.duration_since(next_tick) > Duration::from_millis(100) {
+                    // Resync reference clock after NDI pacing or stalls without burst catch-up.
                     next_tick = now;
                 }
             }

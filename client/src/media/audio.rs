@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig, I24};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use tracing::{info, warn};
@@ -13,6 +13,12 @@ use crate::state::{AudioMeterAtomics, AUDIO_SAMPLE_RATE};
 
 pub type AudioProd = ringbuf::HeapProd<f32>;
 pub type AudioCons = ringbuf::HeapCons<f32>;
+
+const MAX_DELAY_MS: u32 = 500;
+/// Cap playback ring latency to ~100 ms to prevent gradual crystal clock drift
+/// from accumulating into noticeable lip-sync offset over multi-hour events.
+const MAX_OUTPUT_RING_SAMPLES: usize = 4_800; // 100 ms @ 48 kHz
+const TARGET_OUTPUT_RING_SAMPLES: usize = 960; // 20 ms @ 48 kHz
 
 /// Enumerates OS audio input devices by human-readable name.
 pub fn list_audio_input_devices() -> Vec<String> {
@@ -94,8 +100,65 @@ impl LinearResampler {
     }
 }
 
-/// Configurable audio delay line (0–500 ms at 48 kHz) used to lip-sync local Tesira
-/// audio playback against the Magewell NDI-to-HDMI decoder latency.
+/// Pull-based streaming linear interpolator for output callbacks (`src_rate` -> `dst_rate`)
+/// with zero heap allocations.
+pub struct LinearOutputPuller {
+    src_rate: u32,
+    dst_rate: u32,
+    step: f64,
+    phase: f64,
+    prev: f32,
+    next: f32,
+    primed: bool,
+}
+
+impl LinearOutputPuller {
+    pub fn new(src_rate: u32, dst_rate: u32) -> Self {
+        let sr = src_rate.max(1);
+        let dr = dst_rate.max(1);
+        Self {
+            src_rate: sr,
+            dst_rate: dr,
+            step: sr as f64 / dr as f64,
+            phase: 0.0,
+            prev: 0.0,
+            next: 0.0,
+            primed: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = 0.0;
+        self.prev = 0.0;
+        self.next = 0.0;
+        self.primed = false;
+    }
+
+    #[inline]
+    pub fn next_sample(&mut self, mut pull: impl FnMut() -> f32) -> f32 {
+        if self.src_rate == self.dst_rate {
+            return pull();
+        }
+        if !self.primed {
+            self.prev = pull();
+            self.next = pull();
+            self.phase = 0.0;
+            self.primed = true;
+        }
+        let frac = self.phase as f32;
+        let out = self.prev + (self.next - self.prev) * frac;
+        self.phase += self.step;
+        while self.phase >= 1.0 {
+            self.prev = self.next;
+            self.next = pull();
+            self.phase -= 1.0;
+        }
+        out
+    }
+}
+
+/// Configurable audio delay line (0–500 ms) pre-allocated at construction so
+/// adjusting delay at runtime inside a real-time audio callback never reallocates.
 pub struct AudioDelayLine {
     buf: VecDeque<f32>,
     target_samples: usize,
@@ -103,8 +166,9 @@ pub struct AudioDelayLine {
 
 impl AudioDelayLine {
     pub fn new(delay_ms: u32, sample_rate: u32) -> Self {
+        let max_capacity = Self::ms_to_samples(MAX_DELAY_MS, sample_rate).max(1024);
         let target = Self::ms_to_samples(delay_ms, sample_rate);
-        let mut buf = VecDeque::with_capacity(target.max(1024));
+        let mut buf = VecDeque::with_capacity(max_capacity);
         buf.resize(target, 0.0);
         Self {
             buf,
@@ -113,7 +177,7 @@ impl AudioDelayLine {
     }
 
     pub fn ms_to_samples(delay_ms: u32, sample_rate: u32) -> usize {
-        ((delay_ms.min(500) as u64 * sample_rate as u64) / 1000) as usize
+        ((delay_ms.min(MAX_DELAY_MS) as u64 * sample_rate as u64) / 1000) as usize
     }
 
     pub fn set_delay_ms(&mut self, delay_ms: u32, sample_rate: u32) {
@@ -177,11 +241,27 @@ impl EchoGuard {
         }
     }
 
+    pub fn new_with_initial_state(unmute_guard_ms: u64, initial_muted: bool) -> Self {
+        Self {
+            mic_muted: initial_muted,
+            playback_enabled: false,
+            unmute_deadline: None,
+            guard_duration: Duration::from_millis(unmute_guard_ms),
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn set_guard_ms(&mut self, ms: u64) {
         self.guard_duration = Duration::from_millis(ms);
     }
 
-    pub fn update(&mut self, is_receiving: bool, auto_mute_enabled: bool, local_blackout: bool, now: Instant) -> (bool, bool) {
+    pub fn update(
+        &mut self,
+        is_receiving: bool,
+        auto_mute_enabled: bool,
+        local_blackout: bool,
+        now: Instant,
+    ) -> (bool, bool) {
         let should_playback = is_receiving && !local_blackout;
         let should_mute = is_receiving && auto_mute_enabled;
 
@@ -211,10 +291,12 @@ impl EchoGuard {
         (self.mic_muted, self.playback_enabled)
     }
 
+    #[allow(dead_code)]
     pub fn is_mic_muted(&self) -> bool {
         self.mic_muted
     }
 
+    #[allow(dead_code)]
     pub fn is_playback_enabled(&self) -> bool {
         self.playback_enabled
     }
@@ -223,306 +305,501 @@ impl EchoGuard {
 /// Active cpal input stream handle; dropping closes the stream cleanly.
 pub struct AudioInputHandle {
     _stream: Stream,
+    #[allow(dead_code)]
     pub device_name: String,
+    #[allow(dead_code)]
     pub sample_rate: u32,
+    pub errored: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    pub warning: Option<String>,
 }
 
 /// Active cpal output stream handle; dropping closes the stream cleanly.
 pub struct AudioOutputHandle {
     _stream: Stream,
+    #[allow(dead_code)]
     pub device_name: String,
+    #[allow(dead_code)]
     pub sample_rate: u32,
+    pub errored: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    pub warning: Option<String>,
+}
+
+fn build_typed_input_stream<T>(
+    device: &cpal::Device,
+    stream_cfg: StreamConfig,
+    channels: usize,
+    chosen_ch: usize,
+    src_rate: u32,
+    mut prod: AudioProd,
+    meter: Arc<AudioMeterAtomics>,
+    auto_muted: Arc<AtomicBool>,
+    errored: Arc<AtomicBool>,
+) -> Result<Stream, cpal::Error>
+where
+    T: SizedSample + Sample,
+    f32: FromSample<T>,
+{
+    let mut resampler = LinearResampler::new(src_rate, AUDIO_SAMPLE_RATE);
+    let mut scratch_in = Vec::<f32>::with_capacity(8192);
+    let mut scratch_out = Vec::<f32>::with_capacity(8192);
+    let err_flag = Arc::clone(&errored);
+
+    device.build_input_stream(
+        stream_cfg,
+        move |data: &[T], _| {
+            if auto_muted.load(Ordering::Relaxed) {
+                meter.reset();
+                return;
+            }
+            scratch_in.clear();
+            for frame in data.chunks_exact(channels) {
+                scratch_in.push(f32::from_sample(frame[chosen_ch]));
+            }
+            scratch_out.clear();
+            resampler.resample(&scratch_in, &mut scratch_out);
+            meter.update_from_f32(&scratch_out);
+            for &s in &scratch_out {
+                let _ = prod.try_push(s);
+            }
+        },
+        move |err| {
+            warn!("Audio input stream error: {err}");
+            err_flag.store(true, Ordering::Relaxed);
+        },
+        None,
+    )
+}
+
+fn build_typed_output_stream<T>(
+    device: &cpal::Device,
+    stream_cfg: StreamConfig,
+    channels: usize,
+    dst_rate: u32,
+    mut cons: AudioCons,
+    delay_ms_atomic: Arc<AtomicU32>,
+    playback_enabled: Arc<AtomicBool>,
+    errored: Arc<AtomicBool>,
+) -> Result<Stream, cpal::Error>
+where
+    T: SizedSample + Sample + FromSample<f32>,
+{
+    let initial_delay = delay_ms_atomic.load(Ordering::Relaxed);
+    let mut delay_line = AudioDelayLine::new(initial_delay, dst_rate);
+    let mut puller = LinearOutputPuller::new(AUDIO_SAMPLE_RATE, dst_rate);
+    let err_flag = Arc::clone(&errored);
+
+    device.build_output_stream(
+        stream_cfg,
+        move |data: &mut [T], _| {
+            let enabled = playback_enabled.load(Ordering::Relaxed);
+            let target_delay = delay_ms_atomic.load(Ordering::Relaxed);
+            delay_line.set_delay_ms(target_delay, dst_rate);
+
+            if !enabled {
+                // Fully drain stale audio so resume has zero old buffer burst or lag.
+                while cons.try_pop().is_some() {}
+                delay_line.clear();
+                puller.reset();
+                data.fill(T::EQUILIBRIUM);
+                return;
+            }
+
+            // Cap accumulated clock-drift latency in the ring buffer.
+            if cons.occupied_len() > MAX_OUTPUT_RING_SAMPLES {
+                let to_drop = cons.occupied_len().saturating_sub(TARGET_OUTPUT_RING_SAMPLES);
+                for _ in 0..to_drop {
+                    let _ = cons.try_pop();
+                }
+            }
+
+            for frame in data.chunks_exact_mut(channels) {
+                let sample = puller.next_sample(|| cons.try_pop().unwrap_or(0.0));
+                let delayed = delay_line.process_sample(sample).clamp(-1.0, 1.0);
+                frame.fill(T::from_sample(delayed));
+            }
+        },
+        move |err| {
+            warn!("Audio output stream error: {err}");
+            err_flag.store(true, Ordering::Relaxed);
+        },
+        None,
+    )
 }
 
 /// Opens a `cpal` input stream selecting a single channel index (e.g. from a multi-channel
 /// Biamp Tesira USB interface) and pushes 48 kHz mono f32 samples into `prod`.
+/// Returns `(Option<AudioInputHandle>, Option<warning_message>)`.
 pub fn open_audio_input(
     preferred_name: &str,
     channel_index: usize,
-    mut prod: AudioProd,
+    prod: AudioProd,
     meter: Arc<AudioMeterAtomics>,
-) -> Option<AudioInputHandle> {
+    auto_muted: Arc<AtomicBool>,
+) -> (Option<AudioInputHandle>, Option<String>) {
     let host = cpal::default_host();
+    let mut fallback_warning: Option<String> = None;
+
     let device = if preferred_name.trim().is_empty() {
-        host.default_input_device()?
+        match host.default_input_device() {
+            Some(d) => d,
+            None => return (None, Some("No audio input device available".to_string())),
+        }
     } else {
         let target = preferred_name.trim();
-        host.input_devices()
-            .ok()?
-            .find(|d| d.to_string().eq_ignore_ascii_case(target))
+        let matched = host
+            .input_devices()
+            .ok()
+            .and_then(|mut devs| devs.find(|d| d.to_string().eq_ignore_ascii_case(target)))
             .or_else(|| {
                 host.input_devices()
-                    .ok()?
-                    .find(|d| d.to_string().contains(target))
-            })
-            .or_else(|| host.default_input_device())?
+                    .ok()
+                    .and_then(|mut devs| devs.find(|d| d.to_string().contains(target)))
+            });
+        match matched {
+            Some(d) => d,
+            None => match host.default_input_device() {
+                Some(def) => {
+                    let msg = format!(
+                        "Configured audio input '{target}' not found — fell back to '{}'",
+                        def
+                    );
+                    warn!("{msg}");
+                    fallback_warning = Some(msg);
+                    def
+                }
+                None => {
+                    return (
+                        None,
+                        Some(format!("Configured audio input '{target}' not found and no default input available")),
+                    )
+                }
+            },
+        }
     };
 
     let device_name = device.to_string();
     let default_cfg = match device.default_input_config() {
         Ok(c) => c,
         Err(err) => {
-            warn!("No default input config for '{device_name}': {err}");
-            return None;
+            let msg = format!("No default input config for '{device_name}': {err}");
+            warn!("{msg}");
+            return (None, Some(msg));
         }
     };
 
     let sample_format = default_cfg.sample_format();
     let stream_cfg: StreamConfig = default_cfg.into();
     let src_rate = stream_cfg.sample_rate;
-    let channels = stream_cfg.channels as usize;
+    let channels = (stream_cfg.channels as usize).max(1);
     let chosen_ch = channel_index.min(channels.saturating_sub(1));
-
-    let err_fn = |err| {
-        warn!("Audio input stream error: {err}");
-    };
-
-    let resampler = Arc::new(Mutex::new(LinearResampler::new(src_rate, AUDIO_SAMPLE_RATE)));
-    let scratch_in = Arc::new(Mutex::new(Vec::<f32>::with_capacity(2048)));
-    let scratch_out = Arc::new(Mutex::new(Vec::<f32>::with_capacity(2048)));
+    let errored = Arc::new(AtomicBool::new(false));
 
     let stream = match sample_format {
-        SampleFormat::F32 => {
-            let r = Arc::clone(&resampler);
-            let si = Arc::clone(&scratch_in);
-            let so = Arc::clone(&scratch_out);
-            let m = Arc::clone(&meter);
-            device.build_input_stream(
-                stream_cfg,
-                move |data: &[f32], _| {
-                    push_mono_channel(data, channels, chosen_ch, &r, &si, &so, &mut prod, &m);
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::I16 => {
-            let r = Arc::clone(&resampler);
-            let si = Arc::clone(&scratch_in);
-            let so = Arc::clone(&scratch_out);
-            let m = Arc::clone(&meter);
-            device.build_input_stream(
-                stream_cfg,
-                move |data: &[i16], _| {
-                    if let Ok(mut buf) = si.try_lock() {
-                        buf.clear();
-                        let inv = 1.0f32 / 32768.0f32;
-                        for frame in data.chunks_exact(channels) {
-                            buf.push(frame[chosen_ch] as f32 * inv);
-                        }
-                        if let (Ok(mut res), Ok(mut out)) = (r.try_lock(), so.try_lock()) {
-                            out.clear();
-                            res.resample(&buf, &mut out);
-                            m.update_from_f32(&out);
-                            for &s in out.iter() {
-                                let _ = prod.try_push(s);
-                            }
-                        }
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
+        SampleFormat::F32 => build_typed_input_stream::<f32>(
+            &device,
+            stream_cfg,
+            channels,
+            chosen_ch,
+            src_rate,
+            prod,
+            meter,
+            auto_muted,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::F64 => build_typed_input_stream::<f64>(
+            &device,
+            stream_cfg,
+            channels,
+            chosen_ch,
+            src_rate,
+            prod,
+            meter,
+            auto_muted,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::I16 => build_typed_input_stream::<i16>(
+            &device,
+            stream_cfg,
+            channels,
+            chosen_ch,
+            src_rate,
+            prod,
+            meter,
+            auto_muted,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::I24 => build_typed_input_stream::<I24>(
+            &device,
+            stream_cfg,
+            channels,
+            chosen_ch,
+            src_rate,
+            prod,
+            meter,
+            auto_muted,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::I32 => build_typed_input_stream::<i32>(
+            &device,
+            stream_cfg,
+            channels,
+            chosen_ch,
+            src_rate,
+            prod,
+            meter,
+            auto_muted,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::U16 => build_typed_input_stream::<u16>(
+            &device,
+            stream_cfg,
+            channels,
+            chosen_ch,
+            src_rate,
+            prod,
+            meter,
+            auto_muted,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::U8 => build_typed_input_stream::<u8>(
+            &device,
+            stream_cfg,
+            channels,
+            chosen_ch,
+            src_rate,
+            prod,
+            meter,
+            auto_muted,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::I8 => build_typed_input_stream::<i8>(
+            &device,
+            stream_cfg,
+            channels,
+            chosen_ch,
+            src_rate,
+            prod,
+            meter,
+            auto_muted,
+            Arc::clone(&errored),
+        ),
         other => {
-            warn!("Unsupported input sample format {other:?} on '{device_name}'");
-            return None;
+            let msg = format!("Unsupported input sample format {other:?} on '{device_name}'");
+            warn!("{msg}");
+            return (None, Some(msg));
         }
     };
 
     match stream {
         Ok(s) => {
             if let Err(err) = s.play() {
-                warn!("Failed to start audio input stream '{device_name}': {err}");
-                return None;
+                let msg = format!("Failed to start audio input stream '{device_name}': {err}");
+                warn!("{msg}");
+                return (None, Some(msg));
             }
-            info!("Opened audio input '{device_name}' ({src_rate} Hz, ch {chosen_ch}/{channels})");
-            Some(AudioInputHandle {
-                _stream: s,
-                device_name,
-                sample_rate: src_rate,
-            })
+            info!(
+                "Opened audio input '{device_name}' ({src_rate} Hz, {sample_format:?}, ch {chosen_ch}/{channels})"
+            );
+            (
+                Some(AudioInputHandle {
+                    _stream: s,
+                    device_name,
+                    sample_rate: src_rate,
+                    errored,
+                    warning: fallback_warning.clone(),
+                }),
+                fallback_warning,
+            )
         }
         Err(err) => {
-            warn!("Failed to build audio input stream '{device_name}': {err}");
-            None
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_mono_channel(
-    data: &[f32],
-    channels: usize,
-    chosen_ch: usize,
-    resampler: &Arc<Mutex<LinearResampler>>,
-    scratch_in: &Arc<Mutex<Vec<f32>>>,
-    scratch_out: &Arc<Mutex<Vec<f32>>>,
-    prod: &mut AudioProd,
-    meter: &Arc<AudioMeterAtomics>,
-) {
-    if let (Ok(mut input_buf), Ok(mut res), Ok(mut out)) = (
-        scratch_in.try_lock(),
-        resampler.try_lock(),
-        scratch_out.try_lock(),
-    ) {
-        input_buf.clear();
-        for frame in data.chunks_exact(channels) {
-            input_buf.push(frame[chosen_ch]);
-        }
-        out.clear();
-        res.resample(&input_buf, &mut out);
-        meter.update_from_f32(&out);
-        for &s in out.iter() {
-            let _ = prod.try_push(s);
+            let msg = format!("Failed to build audio input stream '{device_name}': {err}");
+            warn!("{msg}");
+            (None, Some(msg))
         }
     }
 }
 
 /// Opens a `cpal` output stream duplicating incoming 48 kHz mono f32 samples across all
-/// output channels with an optional delay ring buffer (`delay_ms_atomic`, 0–500 ms).
+/// output channels with linear resampling and a pre-allocated delay ring buffer (0–500 ms).
+/// Returns `(Option<AudioOutputHandle>, Option<warning_message>)`.
 pub fn open_audio_output(
     preferred_name: &str,
-    mut cons: AudioCons,
+    cons: AudioCons,
     delay_ms_atomic: Arc<AtomicU32>,
-    playback_enabled: Arc<std::sync::atomic::AtomicBool>,
-) -> Option<AudioOutputHandle> {
+    playback_enabled: Arc<AtomicBool>,
+) -> (Option<AudioOutputHandle>, Option<String>) {
     let host = cpal::default_host();
+    let mut fallback_warning: Option<String> = None;
+
     let device = if preferred_name.trim().is_empty() {
-        host.default_output_device()?
+        match host.default_output_device() {
+            Some(d) => d,
+            None => return (None, Some("No audio output device available".to_string())),
+        }
     } else {
         let target = preferred_name.trim();
-        host.output_devices()
-            .ok()?
-            .find(|d| d.to_string().eq_ignore_ascii_case(target))
+        let matched = host
+            .output_devices()
+            .ok()
+            .and_then(|mut devs| devs.find(|d| d.to_string().eq_ignore_ascii_case(target)))
             .or_else(|| {
                 host.output_devices()
-                    .ok()?
-                    .find(|d| d.to_string().contains(target))
-            })
-            .or_else(|| host.default_output_device())?
+                    .ok()
+                    .and_then(|mut devs| devs.find(|d| d.to_string().contains(target)))
+            });
+        match matched {
+            Some(d) => d,
+            None => match host.default_output_device() {
+                Some(def) => {
+                    let msg = format!(
+                        "Configured audio output '{target}' not found — fell back to '{}'",
+                        def
+                    );
+                    warn!("{msg}");
+                    fallback_warning = Some(msg);
+                    def
+                }
+                None => {
+                    return (
+                        None,
+                        Some(format!("Configured audio output '{target}' not found and no default output available")),
+                    )
+                }
+            },
+        }
     };
 
     let device_name = device.to_string();
     let default_cfg = match device.default_output_config() {
         Ok(c) => c,
         Err(err) => {
-            warn!("No default output config for '{device_name}': {err}");
-            return None;
+            let msg = format!("No default output config for '{device_name}': {err}");
+            warn!("{msg}");
+            return (None, Some(msg));
         }
     };
 
     let sample_format = default_cfg.sample_format();
     let stream_cfg: StreamConfig = default_cfg.into();
     let dst_rate = stream_cfg.sample_rate;
-    let channels = stream_cfg.channels as usize;
-
-    let initial_delay = delay_ms_atomic.load(Ordering::Relaxed);
-    let mut delay_line = AudioDelayLine::new(initial_delay, dst_rate);
-    let mut resampler_phase = 0.0f64;
-    let mut cur_sample = 0.0f32;
-    let step = AUDIO_SAMPLE_RATE as f64 / dst_rate as f64;
-
-    let err_fn = |err| {
-        warn!("Audio output stream error: {err}");
-    };
+    let channels = (stream_cfg.channels as usize).max(1);
+    let errored = Arc::new(AtomicBool::new(false));
 
     let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
+        SampleFormat::F32 => build_typed_output_stream::<f32>(
+            &device,
             stream_cfg,
-            move |data: &mut [f32], _| {
-                let enabled = playback_enabled.load(Ordering::Relaxed);
-                let target_delay = delay_ms_atomic.load(Ordering::Relaxed);
-                delay_line.set_delay_ms(target_delay, dst_rate);
-
-                if !enabled {
-                    // Drain stale audio so resume has zero old buffer burst
-                    while cons.occupied_len() > 4800 {
-                        let _ = cons.try_pop();
-                    }
-                    delay_line.clear();
-                    data.fill(0.0);
-                    return;
-                }
-
-                for frame in data.chunks_exact_mut(channels) {
-                    if dst_rate == AUDIO_SAMPLE_RATE {
-                        cur_sample = cons.try_pop().unwrap_or(0.0);
-                    } else {
-                        while resampler_phase >= 1.0 {
-                            cur_sample = cons.try_pop().unwrap_or(0.0);
-                            resampler_phase -= 1.0;
-                        }
-                        resampler_phase += step;
-                    }
-                    let delayed = delay_line.process_sample(cur_sample);
-                    frame.fill(delayed);
-                }
-            },
-            err_fn,
-            None,
+            channels,
+            dst_rate,
+            cons,
+            delay_ms_atomic,
+            playback_enabled,
+            Arc::clone(&errored),
         ),
-        SampleFormat::I16 => {
-            let mut delay_line = AudioDelayLine::new(initial_delay, dst_rate);
-            let mut resampler_phase = 0.0f64;
-            let mut cur_sample = 0.0f32;
-            device.build_output_stream(
-                stream_cfg,
-                move |data: &mut [i16], _| {
-                    let enabled = playback_enabled.load(Ordering::Relaxed);
-                    let target_delay = delay_ms_atomic.load(Ordering::Relaxed);
-                    delay_line.set_delay_ms(target_delay, dst_rate);
-
-                    if !enabled {
-                        while cons.occupied_len() > 4800 {
-                            let _ = cons.try_pop();
-                        }
-                        delay_line.clear();
-                        data.fill(0);
-                        return;
-                    }
-
-                    for frame in data.chunks_exact_mut(channels) {
-                        if dst_rate == AUDIO_SAMPLE_RATE {
-                            cur_sample = cons.try_pop().unwrap_or(0.0);
-                        } else {
-                            while resampler_phase >= 1.0 {
-                                cur_sample = cons.try_pop().unwrap_or(0.0);
-                                resampler_phase -= 1.0;
-                            }
-                            resampler_phase += step;
-                        }
-                        let delayed = delay_line.process_sample(cur_sample);
-                        let s = (delayed.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                        frame.fill(s);
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
+        SampleFormat::F64 => build_typed_output_stream::<f64>(
+            &device,
+            stream_cfg,
+            channels,
+            dst_rate,
+            cons,
+            delay_ms_atomic,
+            playback_enabled,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::I16 => build_typed_output_stream::<i16>(
+            &device,
+            stream_cfg,
+            channels,
+            dst_rate,
+            cons,
+            delay_ms_atomic,
+            playback_enabled,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::I24 => build_typed_output_stream::<I24>(
+            &device,
+            stream_cfg,
+            channels,
+            dst_rate,
+            cons,
+            delay_ms_atomic,
+            playback_enabled,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::I32 => build_typed_output_stream::<i32>(
+            &device,
+            stream_cfg,
+            channels,
+            dst_rate,
+            cons,
+            delay_ms_atomic,
+            playback_enabled,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::U16 => build_typed_output_stream::<u16>(
+            &device,
+            stream_cfg,
+            channels,
+            dst_rate,
+            cons,
+            delay_ms_atomic,
+            playback_enabled,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::U8 => build_typed_output_stream::<u8>(
+            &device,
+            stream_cfg,
+            channels,
+            dst_rate,
+            cons,
+            delay_ms_atomic,
+            playback_enabled,
+            Arc::clone(&errored),
+        ),
+        SampleFormat::I8 => build_typed_output_stream::<i8>(
+            &device,
+            stream_cfg,
+            channels,
+            dst_rate,
+            cons,
+            delay_ms_atomic,
+            playback_enabled,
+            Arc::clone(&errored),
+        ),
         other => {
-            warn!("Unsupported output sample format {other:?} on '{device_name}'");
-            return None;
+            let msg = format!("Unsupported output sample format {other:?} on '{device_name}'");
+            warn!("{msg}");
+            return (None, Some(msg));
         }
     };
 
     match stream {
         Ok(s) => {
             if let Err(err) = s.play() {
-                warn!("Failed to start audio output stream '{device_name}': {err}");
-                return None;
+                let msg = format!("Failed to start audio output stream '{device_name}': {err}");
+                warn!("{msg}");
+                return (None, Some(msg));
             }
-            info!("Opened audio output '{device_name}' ({dst_rate} Hz, {channels} ch)");
-            Some(AudioOutputHandle {
-                _stream: s,
-                device_name,
-                sample_rate: dst_rate,
-            })
+            info!(
+                "Opened audio output '{device_name}' ({dst_rate} Hz, {sample_format:?}, {channels} ch)"
+            );
+            (
+                Some(AudioOutputHandle {
+                    _stream: s,
+                    device_name,
+                    sample_rate: dst_rate,
+                    errored,
+                    warning: fallback_warning.clone(),
+                }),
+                fallback_warning,
+            )
         }
         Err(err) => {
-            warn!("Failed to build audio output stream '{device_name}': {err}");
-            None
+            let msg = format!("Failed to build audio output stream '{device_name}': {err}");
+            warn!("{msg}");
+            (None, Some(msg))
         }
     }
 }
@@ -592,11 +869,36 @@ mod tests {
     }
 
     #[test]
-    fn audio_delay_line_delays_samples() {
-        let mut dl = AudioDelayLine::new(10, 1000); // 10 samples delay
-        for _ in 0..10 {
-            assert_eq!(dl.process_sample(1.0), 0.0);
+    fn linear_output_puller_interpolates_smoothly() {
+        // Upsample 24 kHz -> 48 kHz: linear ramp [0.0, 1.0, 2.0] should produce 0.0, 0.5, 1.0, 1.5
+        let mut puller = LinearOutputPuller::new(24_000, 48_000);
+        let input = [0.0f32, 1.0, 2.0, 3.0];
+        let mut idx = 0usize;
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            out.push(puller.next_sample(|| {
+                let v = *input.get(idx).unwrap_or(&0.0);
+                idx += 1;
+                v
+            }));
         }
-        assert_eq!(dl.process_sample(0.0), 1.0);
+        assert!((out[0] - 0.0).abs() < 1e-5);
+        assert!((out[1] - 0.5).abs() < 1e-5);
+        assert!((out[2] - 1.0).abs() < 1e-5);
+        assert!((out[3] - 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn audio_delay_line_delays_samples_without_reallocating() {
+        let mut dl = AudioDelayLine::new(0, 48_000);
+        let cap_before = dl.buf.capacity();
+        dl.set_delay_ms(500, 48_000);
+        assert_eq!(dl.buf.capacity(), cap_before);
+
+        let mut small = AudioDelayLine::new(10, 1000); // 10 samples delay
+        for _ in 0..10 {
+            assert_eq!(small.process_sample(1.0), 0.0);
+        }
+        assert_eq!(small.process_sample(0.0), 1.0);
     }
 }

@@ -2,7 +2,7 @@
 # Start with: docker compose -f deploy/docker-compose.dev.yml up -d
 services:
   livekit-dev:
-    image: livekit/livekit-server:latest
+    image: livekit/livekit-server:v1.13.4
     container_name: conf-livekit-dev
     restart: unless-stopped
     ports:

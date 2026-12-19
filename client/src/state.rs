@@ -1,10 +1,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ClientConfig, OperatingMode, VideoSourceKind};
+use crate::config::{ClientConfig, OperatingMode, VideoCodecChoice, VideoSourceKind};
 
 pub const FRAME_WIDTH: usize = 1280;
 pub const FRAME_HEIGHT: usize = 720;
@@ -13,6 +13,17 @@ pub const FRAME_INTERVAL: Duration = Duration::from_nanos(33_333_333);
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_SAMPLES_PER_FRAME: usize = 1_600; // 48_000 / 30
 pub const STALE_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+pub const METER_STALE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Acquires a read lock without panicking if another thread panicked while holding the lock.
+pub fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquires a write lock without panicking if another thread panicked while holding the lock.
+pub fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Shared routing state stored in LiveKit Room Metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,16 +98,30 @@ impl ConnectionStatus {
     }
 }
 
-/// Lock-free atomic audio level meter (RMS & peak linear values stored as f32 bits).
-#[derive(Debug, Default)]
+/// Lock-free atomic audio level meter (RMS & peak linear values stored as f32 bits)
+/// with automatic staleness decay so meters drop to silence if a stream stops or mutes.
+#[derive(Debug)]
 pub struct AudioMeterAtomics {
     rms_bits: AtomicU32,
     peak_bits: AtomicU32,
+    last_updated_ms: AtomicU64,
+    epoch: Instant,
+}
+
+impl Default for AudioMeterAtomics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AudioMeterAtomics {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            rms_bits: AtomicU32::new(0),
+            peak_bits: AtomicU32::new(0),
+            last_updated_ms: AtomicU64::new(0),
+            epoch: Instant::now(),
+        }
     }
 
     pub fn update_from_f32(&self, samples: &[f32]) {
@@ -139,17 +164,36 @@ impl AudioMeterAtomics {
     pub fn store(&self, rms: f32, peak: f32) {
         self.rms_bits.store(rms.to_bits(), Ordering::Relaxed);
         self.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+        let ms = self.epoch.elapsed().as_millis() as u64;
+        self.last_updated_ms.store(ms.max(1), Ordering::Relaxed);
     }
 
     pub fn reset(&self) {
-        self.store(0.0, 0.0);
+        self.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.last_updated_ms.store(0, Ordering::Relaxed);
+    }
+
+    pub fn is_fresh(&self, max_age: Duration) -> bool {
+        let last = self.last_updated_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        Duration::from_millis(now_ms.saturating_sub(last)) < max_age
     }
 
     pub fn rms(&self) -> f32 {
+        if !self.is_fresh(METER_STALE_TIMEOUT) {
+            return 0.0;
+        }
         f32::from_bits(self.rms_bits.load(Ordering::Relaxed))
     }
 
     pub fn peak(&self) -> f32 {
+        if !self.is_fresh(METER_STALE_TIMEOUT) {
+            return 0.0;
+        }
         f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
     }
 
@@ -170,7 +214,8 @@ pub fn linear_to_db(val: f32) -> f32 {
     }
 }
 
-/// Thread-safe latest video frame slot holding a 1280x720 UYVY frame.
+/// Thread-safe latest video frame slot holding an Arc-shared 1280x720 UYVY frame
+/// so NDI output workers can borrow pixels without cloning 1.84 MB buffers.
 pub struct FrameSlot {
     inner: Mutex<Option<StampedUyvyFrame>>,
     last_received_ms: AtomicU64,
@@ -179,7 +224,7 @@ pub struct FrameSlot {
 }
 
 pub struct StampedUyvyFrame {
-    pub data: Vec<u8>,
+    pub data: Arc<Vec<u8>>,
     pub width: usize,
     pub height: usize,
     pub received_at: Instant,
@@ -202,33 +247,43 @@ impl FrameSlot {
     }
 
     pub fn store(&self, data: Vec<u8>, width: usize, height: usize) {
+        self.store_arc(Arc::new(data), width, height);
+    }
+
+    pub fn store_arc(&self, data: Arc<Vec<u8>>, width: usize, height: usize) -> Option<Arc<Vec<u8>>> {
         let now = Instant::now();
         let ms = now.saturating_duration_since(self.epoch).as_millis() as u64;
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = Some(StampedUyvyFrame {
-                data,
-                width,
-                height,
-                received_at: now,
-            });
-        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.replace(StampedUyvyFrame {
+            data,
+            width,
+            height,
+            received_at: now,
+        });
         self.last_received_ms.store(ms.max(1), Ordering::Relaxed);
         self.frame_count.fetch_add(1, Ordering::Relaxed);
+        prev.map(|f| f.data)
+    }
+
+    /// Returns a zero-copy `Arc<Vec<u8>>` handle to the latest frame if younger than `max_age`.
+    pub fn get_if_fresh(&self, max_age: Duration) -> Option<Arc<Vec<u8>>> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(frame) = guard.as_ref() {
+            if frame.received_at.elapsed() < max_age {
+                return Some(Arc::clone(&frame.data));
+            }
+        }
+        None
     }
 
     /// Copies the latest frame into `dst` only if it is younger than `max_age`.
     /// Returns true if a live frame was copied, false if offline or stale.
+    #[allow(dead_code)]
     pub fn copy_if_fresh(&self, dst: &mut Vec<u8>, max_age: Duration) -> bool {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
-        if let Some(frame) = guard.as_ref() {
-            if frame.received_at.elapsed() < max_age {
-                dst.resize(frame.data.len(), 0);
-                dst.copy_from_slice(&frame.data);
-                return true;
-            }
+        if let Some(data) = self.get_if_fresh(max_age) {
+            dst.resize(data.len(), 0);
+            dst.copy_from_slice(&data);
+            return true;
         }
         false
     }
@@ -247,9 +302,8 @@ impl FrameSlot {
     }
 
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = None;
-        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
         self.last_received_ms.store(0, Ordering::Relaxed);
     }
 }
@@ -259,8 +313,14 @@ pub struct AppState {
     pub config: RwLock<ClientConfig>,
     pub routing: RwLock<RoutingState>,
     pub connection: RwLock<ConnectionStatus>,
+    /// Pinned mode/identity of the currently active LiveKit session so editing
+    /// settings mid-session cannot cause split-brain routing before reconnect.
+    pub active_session_mode: RwLock<Option<OperatingMode>>,
+    pub active_venue_id: RwLock<Option<String>>,
+    pub reconnect_required: AtomicBool,
+
     pub local_blackout: AtomicBool,
-    pub mic_auto_muted: AtomicBool,
+    pub mic_auto_muted: Arc<AtomicBool>,
     pub playback_enabled: AtomicBool,
     pub ndi_available: AtomicBool,
 
@@ -276,7 +336,10 @@ pub struct AppState {
     pub obs_fps_b_x10: AtomicU32,
     pub obs_online_a: AtomicBool,
     pub obs_online_b: AtomicBool,
+    pub obs_audio_connected_a: AtomicBool,
+    pub obs_audio_connected_b: AtomicBool,
     pub capture_warning: RwLock<Option<String>>,
+    pub audio_warning: RwLock<Option<String>>,
     pub ndi_sources: RwLock<Vec<String>>,
     pub camera_devices: RwLock<Vec<String>>,
     pub audio_inputs: RwLock<Vec<String>>,
@@ -294,8 +357,11 @@ impl AppState {
             config: RwLock::new(config),
             routing: RwLock::new(RoutingState::default()),
             connection: RwLock::new(ConnectionStatus::Disconnected),
+            active_session_mode: RwLock::new(None),
+            active_venue_id: RwLock::new(None),
+            reconnect_required: AtomicBool::new(false),
             local_blackout: AtomicBool::new(false),
-            mic_auto_muted: AtomicBool::new(false),
+            mic_auto_muted: Arc::new(AtomicBool::new(false)),
             playback_enabled: AtomicBool::new(false),
             ndi_available: AtomicBool::new(false),
             mic_meter: Arc::new(AudioMeterAtomics::new()),
@@ -307,7 +373,10 @@ impl AppState {
             obs_fps_b_x10: AtomicU32::new(0),
             obs_online_a: AtomicBool::new(false),
             obs_online_b: AtomicBool::new(false),
+            obs_audio_connected_a: AtomicBool::new(false),
+            obs_audio_connected_b: AtomicBool::new(false),
             capture_warning: RwLock::new(None),
+            audio_warning: RwLock::new(None),
             ndi_sources: RwLock::new(Vec::new()),
             camera_devices: RwLock::new(Vec::new()),
             audio_inputs: RwLock::new(Vec::new()),
@@ -319,12 +388,18 @@ impl AppState {
     }
 
     pub fn snapshot(&self) -> StatusSnapshot {
-        let cfg = self.config.read().unwrap().clone();
-        let routing = self.routing.read().unwrap().clone();
-        let connection = self.connection.read().unwrap().clone();
-        let capture_warning = self.capture_warning.read().unwrap().clone();
+        let cfg = read_lock(&self.config).clone();
+        let routing = read_lock(&self.routing).clone();
+        let connection = read_lock(&self.connection).clone();
+        let active_session_mode = *read_lock(&self.active_session_mode);
+        let active_venue_id = read_lock(&self.active_venue_id).clone();
+        let capture_warning = read_lock(&self.capture_warning).clone();
+        let audio_warning = read_lock(&self.audio_warning).clone();
         StatusSnapshot {
-            mode: cfg.mode,
+            mode: active_session_mode.unwrap_or(cfg.mode),
+            active_venue_id,
+            video_codec: cfg.video_codec,
+            reconnect_required: self.reconnect_required.load(Ordering::Relaxed),
             routing,
             connection,
             local_blackout: self.local_blackout.load(Ordering::Relaxed),
@@ -345,32 +420,43 @@ impl AppState {
             obs_online_a: self.obs_online_a.load(Ordering::Relaxed),
             obs_online_b: self.obs_online_b.load(Ordering::Relaxed),
             capture_warning,
-            ndi_sources: self.ndi_sources.read().unwrap().clone(),
-            camera_devices: self.camera_devices.read().unwrap().clone(),
-            audio_inputs: self.audio_inputs.read().unwrap().clone(),
-            audio_outputs: self.audio_outputs.read().unwrap().clone(),
+            audio_warning,
+            ndi_sources: read_lock(&self.ndi_sources).clone(),
+            camera_devices: read_lock(&self.camera_devices).clone(),
+            audio_inputs: read_lock(&self.audio_inputs).clone(),
+            audio_outputs: read_lock(&self.audio_outputs).clone(),
         }
     }
 
     /// Computes whether the Venue Mode NDI output should show the live remote
-    /// feed right now (false = continuous black frame).
+    /// feed right now (false = continuous black frame). Uses the active session's
+    /// pinned identity so mid-session UI config edits never split-brain routing.
     pub fn should_output_live_venue_video(&self) -> bool {
         if self.local_blackout.load(Ordering::Relaxed) {
             return false;
         }
-        let cfg = self.config.read().unwrap();
-        let other = match cfg.mode.other_venue_id() {
+        let active_id = read_lock(&self.active_venue_id).clone();
+        let my_id = match active_id {
             Some(id) => id,
-            None => return false,
+            None => {
+                let cfg = read_lock(&self.config);
+                match cfg.mode.venue_id() {
+                    Some(id) => id.to_string(),
+                    None => return false,
+                }
+            }
         };
-        let routing = self.routing.read().unwrap();
-        routing.active_venue == other && self.venue_remote_frame.is_fresh(STALE_FRAME_TIMEOUT)
+        let routing = read_lock(&self.routing);
+        routing.is_venue_receiving(&my_id) && self.venue_remote_frame.is_fresh(STALE_FRAME_TIMEOUT)
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct StatusSnapshot {
     pub mode: OperatingMode,
+    pub active_venue_id: Option<String>,
+    pub video_codec: VideoCodecChoice,
+    pub reconnect_required: bool,
     pub routing: RoutingState,
     pub connection: ConnectionStatus,
     pub local_blackout: bool,
@@ -391,6 +477,7 @@ pub struct StatusSnapshot {
     pub obs_online_a: bool,
     pub obs_online_b: bool,
     pub capture_warning: Option<String>,
+    pub audio_warning: Option<String>,
     pub ndi_sources: Vec<String>,
     pub camera_devices: Vec<String>,
     pub audio_inputs: Vec<String>,
@@ -472,11 +559,15 @@ mod tests {
     }
 
     #[test]
-    fn meter_atomics_compute_rms_and_peak() {
+    fn meter_atomics_compute_rms_and_peak_and_reset() {
         let meter = AudioMeterAtomics::new();
+        assert_eq!(meter.rms(), 0.0);
         meter.update_from_f32(&[0.5, -0.5, 0.5, -0.5]);
         assert!((meter.rms() - 0.5).abs() < 1e-4);
         assert!((meter.peak() - 0.5).abs() < 1e-4);
         assert!((meter.rms_db() - (-6.0206)).abs() < 0.05);
+        meter.reset();
+        assert_eq!(meter.rms(), 0.0);
+        assert_eq!(meter.peak(), 0.0);
     }
 }
