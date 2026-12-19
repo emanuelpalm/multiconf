@@ -1,0 +1,10 @@
+.git/
+.gitignore
+client/
+deploy/.env
+*.local
+*.log
+server/node_modules/
+server/dist/
+web/node_modules/
+web/dist/

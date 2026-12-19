@@ -21,7 +21,39 @@ use crate::livekit_bridge::run_livekit_supervisor;
 use crate::media::audio::{list_audio_input_devices, list_audio_output_devices};
 use crate::media::camera::list_camera_devices;
 use crate::ndi::{discover_sources, init_ndi};
-use crate::state::{AppState, UiCommand};
+use crate::state::{read_lock, write_lock, AppState, UiCommand};
+
+/// Raises Windows system timer resolution to 1 ms for smooth 30 fps NDI/capture
+/// pacing and 10 ms audio ticks, automatically restoring it on drop.
+struct HighResTimerGuard;
+
+#[cfg(target_os = "windows")]
+mod win_timer {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        pub fn timeBeginPeriod(u_period: u32) -> u32;
+        pub fn timeEndPeriod(u_period: u32) -> u32;
+    }
+}
+
+impl HighResTimerGuard {
+    fn activate() -> Self {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            win_timer::timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            win_timer::timeEndPeriod(1);
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "conf-client", about = "Dual-Venue Conference AV Bridge client")]
@@ -69,13 +101,42 @@ fn refresh_devices(state: &Arc<AppState>, ndi: &Option<Arc<grafton_ndi::Ndi>>) {
         Vec::new()
     };
 
-    *state.audio_inputs.write().unwrap() = audio_in;
-    *state.audio_outputs.write().unwrap() = audio_out;
-    *state.camera_devices.write().unwrap() = cams;
-    *state.ndi_sources.write().unwrap() = ndi_sources;
+    *write_lock(&state.audio_inputs) = audio_in;
+    *write_lock(&state.audio_outputs) = audio_out;
+    *write_lock(&state.camera_devices) = cams;
+    *write_lock(&state.ndi_sources) = ndi_sources;
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("Received SIGINT — shutting down cleanly...");
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                info!("Received SIGTERM — shutting down cleanly...");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        info!("Received Ctrl+C — shutting down cleanly...");
+    }
 }
 
 fn main() -> anyhow::Result<()> {
+    let _timer_guard = HighResTimerGuard::activate();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -114,7 +175,9 @@ fn main() -> anyhow::Result<()> {
             "ndi" => VideoSourceKind::Ndi,
             "os-camera" | "camera" | "cam" => VideoSourceKind::OsCamera,
             "test-pattern" | "test" => VideoSourceKind::TestPattern,
-            _ => anyhow::bail!("Invalid --video-source '{src}'. Expected: ndi, os-camera, test-pattern"),
+            _ => anyhow::bail!(
+                "Invalid --video-source '{src}'. Expected: ndi, os-camera, test-pattern"
+            ),
         };
     }
     if cli.auto_connect {
@@ -124,7 +187,8 @@ fn main() -> anyhow::Result<()> {
         cfg.force_relay = true;
     }
 
-    let auto_start = cfg.auto_connect || cli.headless;
+    let run_headless = cli.headless || !cfg!(feature = "gui");
+    let auto_start = cfg.auto_connect || run_headless;
     let app_state = AppState::new(cfg);
 
     let ndi = init_ndi();
@@ -134,6 +198,7 @@ fn main() -> anyhow::Result<()> {
 
     // Spawn background Tokio runtime so GPUI owns the main thread cleanly
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
+    let signal_tx = cmd_tx.clone();
     let bg_state = Arc::clone(&app_state);
     let bg_ndi = ndi.clone();
 
@@ -152,6 +217,15 @@ fn main() -> anyhow::Result<()> {
                 tokio::task::spawn_blocking(move || {
                     refresh_devices(&init_state, &init_ndi);
                 });
+
+                // In headless mode, wire OS SIGINT/SIGTERM directly to UiCommand::Shutdown
+                if run_headless {
+                    let tx = signal_tx.clone();
+                    tokio::spawn(async move {
+                        wait_for_shutdown_signal().await;
+                        let _ = tx.send(UiCommand::Shutdown);
+                    });
+                }
 
                 let mut active_stop: Option<Arc<AtomicBool>> = None;
                 let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -198,10 +272,10 @@ fn main() -> anyhow::Result<()> {
                             info!("Local blackout set to {val}");
                         }
                         UiCommand::UpdateConfig(new_cfg) => {
-                            *bg_state.config.write().unwrap() = new_cfg;
+                            *write_lock(&bg_state.config) = new_cfg;
                         }
                         UiCommand::SetVideoSource { kind, name } => {
-                            let mut c = bg_state.config.write().unwrap();
+                            let mut c = write_lock(&bg_state.config);
                             c.video_source_kind = kind;
                             match kind {
                                 VideoSourceKind::Ndi => c.ndi_input_name = name,
@@ -230,16 +304,11 @@ fn main() -> anyhow::Result<()> {
             });
         })?;
 
-    if cli.headless {
+    if run_headless {
         info!(
-            "Running conf-client in headless mode (mode={})",
-            app_state.config.read().unwrap().mode.as_str()
+            "Running conf-client in headless mode (mode={}); press Ctrl+C to stop",
+            read_lock(&app_state.config).mode.as_str()
         );
-        let (tx_ctrlc, rx_ctrlc) = std::sync::mpsc::channel::<()>();
-        // Wait until process termination
-        let _ = rx_ctrlc.recv();
-        drop(tx_ctrlc);
-        let _ = cmd_tx.send(UiCommand::Shutdown);
         let _ = rt_handle.join();
         return Ok(());
     }
@@ -248,12 +317,6 @@ fn main() -> anyhow::Result<()> {
     {
         ui::run_gui(app_state, cmd_tx.clone());
         let _ = cmd_tx.send(UiCommand::Shutdown);
-        let _ = rt_handle.join();
-    }
-
-    #[cfg(not(feature = "gui"))]
-    {
-        info!("Built without 'gui' feature; waiting in headless mode");
         let _ = rt_handle.join();
     }
 

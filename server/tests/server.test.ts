@@ -1,5 +1,9 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { RoutingState, ServerConfig } from "../src/config.js";
+import { LoginRateLimiter } from "../src/auth.js";
+import { loadConfig, type RoutingState, type ServerConfig } from "../src/config.js";
 import { createApp } from "../src/index.js";
 import type { LiveKitService, LiveKitTokenParams } from "../src/livekit.js";
 
@@ -14,7 +18,7 @@ function makeTestConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
     publicLivekitUrl: "wss://lk.example.com",
     livekitApiKey: "devkey",
     livekitApiSecret: "secret",
-    cookieSecret: "test-cookie-secret-1234567890",
+    cookieSecret: "test-cookie-secret-1234567890123456",
     orchestratorPass: "orch-secret",
     viewerPass: "view-secret",
     venueKeys: new Map([
@@ -27,20 +31,28 @@ function makeTestConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
   };
 }
 
-function makeMockLiveKit(): LiveKitService & {
+function makeMockLiveKit(initialRoomState: RoutingState | null = null): LiveKitService & {
+  roomState: RoutingState | null;
   lastEnsureState: RoutingState | null;
   lastMetadataState: RoutingState | null;
   lastTokenParams: LiveKitTokenParams | null;
 } {
   return {
+    roomState: initialRoomState,
     lastEnsureState: null,
     lastMetadataState: null,
     lastTokenParams: null,
-    async ensureRoom(state: RoutingState) {
-      this.lastEnsureState = state;
+    async ensureRoom(fallbackState: RoutingState) {
+      this.lastEnsureState = fallbackState;
+      if (this.roomState) {
+        return this.roomState;
+      }
+      this.roomState = fallbackState;
+      return fallbackState;
     },
     async updateRoomMetadata(state: RoutingState) {
       this.lastMetadataState = state;
+      this.roomState = state;
     },
     async createToken(params: LiveKitTokenParams) {
       this.lastTokenParams = params;
@@ -63,7 +75,7 @@ describe("conf-bridge control server", () => {
     expect(await res.json()).toEqual({ ok: true });
   });
 
-  it("handles login, /me, and logout for orchestrator and viewer", async () => {
+  it("handles login, /me, logout, and server-side session revocation", async () => {
     const app = createApp(makeTestConfig(), makeMockLiveKit());
 
     // Unauthenticated /me
@@ -101,16 +113,51 @@ describe("conf-bridge control server", () => {
     });
     expect(await meTampered.json()).toEqual({ authenticated: false });
 
-    // Logout clears cookie
+    // Logout clears cookie AND revokes session server-side
     const logout = await app.request("/api/auth/logout", {
       method: "POST",
       headers: { cookie: orchCookie },
     });
     expect(logout.status).toBe(200);
     expect(logout.headers.get("set-cookie")).toContain("Max-Age=0");
+
+    // Replaying the revoked cookie is rejected
+    const meAfterLogout = await app.request("/api/auth/me", {
+      headers: { cookie: orchCookie },
+    });
+    expect(await meAfterLogout.json()).toEqual({ authenticated: false });
   });
 
-  it("issues scoped LiveKit tokens for venues, obs-bridge, orchestrator, and viewer", async () => {
+  it("rate-limits repeated failed logins", async () => {
+    const app = createApp(makeTestConfig(), makeMockLiveKit(), undefined, {
+      rateLimiter: new LoginRateLimiter(3, 60_000),
+    });
+
+    for (let i = 0; i < 3; i++) {
+      const res = await app.request("/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": "203.0.113.10",
+        },
+        body: JSON.stringify({ password: "wrong" }),
+      });
+      expect(res.status).toBe(401);
+    }
+
+    const blocked = await app.request("/api/auth/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": "203.0.113.10",
+      },
+      body: JSON.stringify({ password: "orch-secret" }),
+    });
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("retry-after")).toBeTruthy();
+  });
+
+  it("issues least-privilege LiveKit tokens for venues, obs-bridge, orchestrator, and viewer", async () => {
     const lk = makeMockLiveKit();
     const app = createApp(makeTestConfig(), lk);
 
@@ -125,7 +172,7 @@ describe("conf-bridge control server", () => {
     });
     expect(badKey.status).toBe(401);
 
-    // Venue A API key gets canPublish: true
+    // Venue A API key gets canPublish: true, canPublishData: false
     const venueARes = await app.request("/api/token", {
       method: "POST",
       headers: { "x-api-key": "key-venue-a" },
@@ -139,6 +186,7 @@ describe("conf-bridge control server", () => {
     expect(venueABody.venues).toEqual(["venue-a", "venue-b"]);
     expect(lk.lastTokenParams?.canPublish).toBe(true);
     expect(lk.lastTokenParams?.canSubscribe).toBe(true);
+    expect(lk.lastTokenParams?.canPublishData).toBe(false);
 
     // OBS Bridge API key gets canPublish: false
     const obsRes = await app.request("/api/token", {
@@ -151,6 +199,7 @@ describe("conf-bridge control server", () => {
     expect(obsBody.role).toBe("obs-bridge");
     expect(lk.lastTokenParams?.canPublish).toBe(false);
     expect(lk.lastTokenParams?.canSubscribe).toBe(true);
+    expect(lk.lastTokenParams?.canPublishData).toBe(false);
 
     // Viewer session gets canPublish: false
     const viewLogin = await app.request("/api/auth/login", {
@@ -168,21 +217,31 @@ describe("conf-bridge control server", () => {
     expect(String(viewBody.identity)).toMatch(/^view-[a-f0-9]{6}$/);
     expect(viewBody.role).toBe("viewer");
     expect(lk.lastTokenParams?.canPublish).toBe(false);
+    expect(lk.lastTokenParams?.canPublishData).toBe(false);
   });
 
-  it("enforces orchestrator-only authorization and venue validation on POST /api/route", async () => {
-    const lk = makeMockLiveKit();
+  it("preserves live LiveKit room metadata across server restarts", async () => {
+    const liveState: RoutingState = {
+      activeVenue: "venue-b",
+      autoMuteReceivingVenue: true,
+      updatedAt: 999999,
+    };
+    const lk = makeMockLiveKit(liveState);
     const updateSpy = vi.spyOn(lk, "updateRoomMetadata");
+    // Brand-new server instance (simulating process restart)
     const app = createApp(makeTestConfig(), lk);
 
-    // Login viewer & orchestrator
-    const viewCookie = extractCookie(
-      await app.request("/api/auth/login", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ password: "view-secret" }),
-      }),
-    );
+    // Reconnecting venue client fetches token -> must NOT clobber activeVenue to "none"
+    const tokenRes = await app.request("/api/token", {
+      method: "POST",
+      headers: { "x-api-key": "key-venue-a" },
+    });
+    expect(tokenRes.status).toBe(200);
+    const tokenBody = (await tokenRes.json()) as { state: RoutingState };
+    expect(tokenBody.state).toEqual(liveState);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Partial route mutation after restart preserves activeVenue
     const orchCookie = extractCookie(
       await app.request("/api/auth/login", {
         method: "POST",
@@ -190,6 +249,130 @@ describe("conf-bridge control server", () => {
         body: JSON.stringify({ password: "orch-secret" }),
       }),
     );
+    const patchRes = await app.request("/api/route", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: orchCookie },
+      body: JSON.stringify({ autoMuteReceivingVenue: false }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = (await patchRes.json()) as RoutingState;
+    expect(patched.activeVenue).toBe("venue-b");
+    expect(patched.autoMuteReceivingVenue).toBe(false);
+  });
+
+  it("serializes concurrent POST /api/route mutations without lost updates", async () => {
+    const lk = makeMockLiveKit();
+    let callCount = 0;
+    lk.updateRoomMetadata = async (state: RoutingState) => {
+      callCount += 1;
+      const delay = callCount === 1 ? 40 : 5;
+      await new Promise((r) => setTimeout(r, delay));
+      lk.lastMetadataState = state;
+      lk.roomState = state;
+    };
+
+    const app = createApp(makeTestConfig(), lk);
+    const orchCookie = extractCookie(
+      await app.request("/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "orch-secret" }),
+      }),
+    );
+
+    const [r1, r2] = await Promise.all([
+      app.request("/api/route", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: orchCookie },
+        body: JSON.stringify({ activeVenue: "venue-a" }),
+      }),
+      app.request("/api/route", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: orchCookie },
+        body: JSON.stringify({ autoMuteReceivingVenue: false }),
+      }),
+    ]);
+
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    // Second serialized update sees the first update's activeVenue
+    expect(lk.roomState?.activeVenue).toBe("venue-a");
+    expect(lk.roomState?.autoMuteReceivingVenue).toBe(false);
+  });
+
+  it("enforces orchestrator-only auth, CSRF origin, Content-Type, and venue validation on POST /api/route", async () => {
+    const lk = makeMockLiveKit();
+    const updateSpy = vi.spyOn(lk, "updateRoomMetadata");
+    const app = createApp(
+      makeTestConfig({ appOrigin: "https://app.example.com" }),
+      lk,
+    );
+
+    // Login viewer & orchestrator
+    const viewCookie = extractCookie(
+      await app.request("/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://app.example.com",
+        },
+        body: JSON.stringify({ password: "view-secret" }),
+      }),
+    );
+    const orchCookie = extractCookie(
+      await app.request("/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://app.example.com",
+        },
+        body: JSON.stringify({ password: "orch-secret" }),
+      }),
+    );
+
+    // Cross-origin / sibling-subdomain CSRF blocked -> 403
+    expect(
+      (
+        await app.request("/api/route", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://evil.example.com",
+            cookie: orchCookie,
+          },
+          body: JSON.stringify({ activeVenue: "venue-a" }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await app.request("/api/route", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "sec-fetch-site": "same-site",
+            cookie: orchCookie,
+          },
+          body: JSON.stringify({ activeVenue: "venue-a" }),
+        })
+      ).status,
+    ).toBe(403);
+
+    // Non-JSON Content-Type rejected -> 415
+    expect(
+      (
+        await app.request("/api/route", {
+          method: "POST",
+          headers: {
+            "content-type": "text/plain",
+            origin: "https://app.example.com",
+            cookie: orchCookie,
+          },
+          body: JSON.stringify({ activeVenue: "venue-a" }),
+        })
+      ).status,
+    ).toBe(415);
 
     // Unauthenticated -> 401
     expect(
@@ -207,7 +390,11 @@ describe("conf-bridge control server", () => {
       (
         await app.request("/api/route", {
           method: "POST",
-          headers: { "content-type": "application/json", cookie: viewCookie },
+          headers: {
+            "content-type": "application/json",
+            origin: "https://app.example.com",
+            cookie: viewCookie,
+          },
           body: JSON.stringify({ activeVenue: "venue-a" }),
         })
       ).status,
@@ -229,7 +416,11 @@ describe("conf-bridge control server", () => {
       (
         await app.request("/api/route", {
           method: "POST",
-          headers: { "content-type": "application/json", cookie: orchCookie },
+          headers: {
+            "content-type": "application/json",
+            origin: "https://app.example.com",
+            cookie: orchCookie,
+          },
           body: JSON.stringify({ activeVenue: "venue-z" }),
         })
       ).status,
@@ -240,7 +431,11 @@ describe("conf-bridge control server", () => {
       (
         await app.request("/api/route", {
           method: "POST",
-          headers: { "content-type": "application/json", cookie: orchCookie },
+          headers: {
+            "content-type": "application/json",
+            origin: "https://app.example.com",
+            cookie: orchCookie,
+          },
           body: JSON.stringify({ autoMuteReceivingVenue: "yes" }),
         })
       ).status,
@@ -249,7 +444,11 @@ describe("conf-bridge control server", () => {
     // Orchestrator valid route change -> 200 and updates LiveKit metadata
     const res = await app.request("/api/route", {
       method: "POST",
-      headers: { "content-type": "application/json", cookie: orchCookie },
+      headers: {
+        "content-type": "application/json",
+        origin: "https://app.example.com",
+        cookie: orchCookie,
+      },
       body: JSON.stringify({ activeVenue: "venue-a", autoMuteReceivingVenue: false }),
     });
     expect(res.status).toBe(200);
@@ -270,13 +469,68 @@ describe("conf-bridge control server", () => {
     // Standby reset
     const standby = await app.request("/api/route", {
       method: "POST",
-      headers: { "content-type": "application/json", cookie: orchCookie },
+      headers: {
+        "content-type": "application/json",
+        origin: "https://app.example.com",
+        cookie: orchCookie,
+      },
       body: JSON.stringify({ activeVenue: "none" }),
     });
     expect(standby.status).toBe(200);
     const standbyState = (await standby.json()) as RoutingState;
     expect(standbyState.activeVenue).toBe("none");
     expect(standbyState.autoMuteReceivingVenue).toBe(false);
+  });
+
+  it("returns JSON 404 for unknown /api/* paths even when SPA dist exists", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conf-spa-"));
+    try {
+      fs.writeFileSync(path.join(tmpDir, "index.html"), "<html>SPA</html>");
+      const app = createApp(makeTestConfig({ webDistDir: tmpDir }), makeMockLiveKit());
+
+      const unknownApi = await app.request("/api/does-not-exist");
+      expect(unknownApi.status).toBe(404);
+      expect(await unknownApi.json()).toEqual({ error: "Not found" });
+
+      const rootApi = await app.request("/api");
+      expect(rootApi.status).toBe(404);
+
+      const spaFallback = await app.request("/dashboard");
+      expect(spaFallback.status).toBe(200);
+      expect(await spaFallback.text()).toContain("SPA");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates production config thoroughly", () => {
+    const baseProdEnv: NodeJS.ProcessEnv = {
+      NODE_ENV: "production",
+      PORT: "3000",
+      VENUES: "venue-a,venue-b",
+      LIVEKIT_API_KEY: "prod-lk-key",
+      LIVEKIT_API_SECRET: "a".repeat(32),
+      COOKIE_SECRET: "b".repeat(32),
+      ORCHESTRATOR_PASS: "strong-orch-pass",
+      VIEWER_PASS: "strong-view-pass",
+      VENUE_A_KEY: "prod-venue-a-key",
+      VENUE_B_KEY: "prod-venue-b-key",
+      OBS_KEY: "prod-obs-key",
+    };
+
+    expect(() => loadConfig(baseProdEnv)).not.toThrow();
+    expect(() =>
+      loadConfig({ ...baseProdEnv, VENUE_B_KEY: "" }),
+    ).toThrow(/VENUE_B_KEY/);
+    expect(() =>
+      loadConfig({ ...baseProdEnv, VIEWER_PASS: baseProdEnv.ORCHESTRATOR_PASS }),
+    ).toThrow(/distinct/);
+    expect(() =>
+      loadConfig({ ...baseProdEnv, COOKIE_SECRET: "change-me-still-default-secret-value" }),
+    ).toThrow(/change-me/);
+    expect(() =>
+      loadConfig({ ...baseProdEnv, PORT: "not-a-port" }),
+    ).toThrow(/Invalid PORT/);
   });
 
   it("supports N-venue configured lists", async () => {

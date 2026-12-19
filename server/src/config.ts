@@ -12,6 +12,8 @@ export interface ServerConfig {
   host: string;
   port: number;
   isProduction: boolean;
+  /** Optional explicit origin (e.g. "https://app.yourdomain.com") allowed for cookie-authed mutations */
+  appOrigin?: string;
   roomName: string;
   venues: string[];
   livekitUrl: string;
@@ -71,15 +73,34 @@ export function parseVenueKeys(
   return map;
 }
 
+export function parsePort(raw: string | undefined): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return 3000;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid PORT "${raw}": must be an integer between 0 and 65535`);
+  }
+  const port = Number.parseInt(trimmed, 10);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid PORT "${raw}": must be an integer between 0 and 65535`);
+  }
+  return port;
+}
+
+function isPlaceholderSecret(val: string): boolean {
+  return val.toLowerCase().startsWith("change-me");
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const isProduction = env.NODE_ENV === "production";
   const venues = parseVenues(env.VENUES);
   const venueKeys = parseVenueKeys(env, venues);
+  const port = parsePort(env.PORT);
 
   const livekitUrl = env.LIVEKIT_URL?.trim() || "http://127.0.0.1:7880";
   const publicLivekitUrl =
     env.PUBLIC_LIVEKIT_URL?.trim() ||
     livekitUrl.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
+  const appOrigin = env.APP_ORIGIN?.trim() || undefined;
 
   const livekitApiKey = env.LIVEKIT_API_KEY?.trim() || (isProduction ? "" : "devkey");
   const livekitApiSecret =
@@ -108,18 +129,55 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     if (!orchestratorPass) missing.push("ORCHESTRATOR_PASS");
     if (!viewerPass) missing.push("VIEWER_PASS");
     if (!obsKey) missing.push("OBS_KEY");
-    if (venueKeys.size === 0) missing.push("VENUE_A_KEY/VENUE_B_KEY or VENUE_KEYS");
+
+    for (const venueId of venues) {
+      if (!venueKeys.has(venueId)) {
+        const envName = `${venueId.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_KEY`;
+        missing.push(`${envName} (or VENUE_KEYS entry for "${venueId}")`);
+      }
+    }
     if (missing.length > 0) {
       throw new Error(
         `Missing required production environment variables: ${missing.join(", ")}`,
       );
     }
+
+    const errors: string[] = [];
+    if (cookieSecret.length < 32) {
+      errors.push("COOKIE_SECRET must be at least 32 characters in production");
+    }
+    if (livekitApiSecret.length < 32) {
+      errors.push("LIVEKIT_API_SECRET must be at least 32 characters in production");
+    }
+    if (orchestratorPass === viewerPass) {
+      errors.push("ORCHESTRATOR_PASS and VIEWER_PASS must be distinct in production");
+    }
+    const secretsToCheck: Array<[string, string]> = [
+      ["LIVEKIT_API_KEY", livekitApiKey],
+      ["LIVEKIT_API_SECRET", livekitApiSecret],
+      ["COOKIE_SECRET", cookieSecret],
+      ["ORCHESTRATOR_PASS", orchestratorPass],
+      ["VIEWER_PASS", viewerPass],
+      ["OBS_KEY", obsKey],
+      ...Array.from(venueKeys.entries()).map(
+        ([v, k]): [string, string] => [`venue key (${v})`, k],
+      ),
+    ];
+    for (const [label, value] of secretsToCheck) {
+      if (isPlaceholderSecret(value)) {
+        errors.push(`${label} must not use a "change-me*" placeholder in production`);
+      }
+    }
+    if (errors.length > 0) {
+      throw new Error(`Invalid production configuration: ${errors.join("; ")}`);
+    }
   }
 
   return {
     host: env.HOST?.trim() || "0.0.0.0",
-    port: Number.parseInt(env.PORT ?? "3000", 10),
+    port,
     isProduction,
+    appOrigin,
     roomName: env.ROOM_NAME?.trim() || "conference-main",
     venues,
     livekitUrl,

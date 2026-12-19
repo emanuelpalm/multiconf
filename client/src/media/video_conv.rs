@@ -13,7 +13,9 @@ pub struct I420Frame {
 impl I420Frame {
     pub fn new(width: usize, height: usize) -> Self {
         let y_len = width * height;
-        let uv_len = (width / 2) * (height / 2);
+        let uv_w = width.div_ceil(2);
+        let uv_h = height.div_ceil(2);
+        let uv_len = uv_w * uv_h;
         Self {
             width,
             height,
@@ -23,7 +25,12 @@ impl I420Frame {
         }
     }
 
+    pub fn uv_width(&self) -> usize {
+        self.width.div_ceil(2)
+    }
+
     /// Pre-allocated BT.709 video black frame (Y=16, U=128, V=128).
+    #[allow(dead_code)]
     pub fn black(width: usize, height: usize) -> Self {
         Self::new(width, height)
     }
@@ -38,15 +45,19 @@ impl I420Frame {
 /// Pre-allocated 1280×720 UYVY BT.709 video black frame:
 /// `[U=0x80, Y0=0x10, V=0x80, Y1=0x10]` repeated across every pixel pair.
 pub fn black_uyvy_frame(width: usize, height: usize) -> Vec<u8> {
-    assert!(width.is_multiple_of(2), "UYVY width must be even");
-    let mut buf = vec![0u8; width * height * 2];
+    let w = width & !1;
+    let mut buf = vec![0u8; w * height * 2];
+    fill_black_uyvy(&mut buf);
+    buf
+}
+
+fn fill_black_uyvy(buf: &mut [u8]) {
     for chunk in buf.chunks_exact_mut(4) {
         chunk[0] = 0x80; // U
         chunk[1] = 0x10; // Y0
         chunk[2] = 0x80; // V
         chunk[3] = 0x10; // Y1
     }
-    buf
 }
 
 pub fn default_black_uyvy_720p() -> Vec<u8> {
@@ -54,6 +65,7 @@ pub fn default_black_uyvy_720p() -> Vec<u8> {
 }
 
 /// Converts planar I420 (with arbitrary strides) to packed UYVY (`width * height * 2`).
+/// Falls back to BT.709 black instead of panicking if any plane is truncated.
 pub fn i420_to_uyvy(
     y_plane: &[u8],
     y_stride: usize,
@@ -67,15 +79,32 @@ pub fn i420_to_uyvy(
 ) {
     let w = width & !1;
     out.resize(w * height * 2, 0);
+    if w == 0 || height == 0 || y_stride < w || u_stride < w / 2 || v_stride < w / 2 {
+        fill_black_uyvy(out);
+        return;
+    }
+
     let out_stride = w * 2;
     let half_w = w / 2;
 
     for row in 0..height {
-        let y_row = &y_plane[row * y_stride..];
+        let y_start = row.saturating_mul(y_stride);
         let uv_row = row / 2;
-        let u_row = &u_plane[uv_row * u_stride..];
-        let v_row = &v_plane[uv_row * v_stride..];
+        let u_start = uv_row.saturating_mul(u_stride);
+        let v_start = uv_row.saturating_mul(v_stride);
         let dst = &mut out[row * out_stride..(row + 1) * out_stride];
+
+        if y_start.saturating_add(w) > y_plane.len()
+            || u_start.saturating_add(half_w) > u_plane.len()
+            || v_start.saturating_add(half_w) > v_plane.len()
+        {
+            fill_black_uyvy(dst);
+            continue;
+        }
+
+        let y_row = &y_plane[y_start..y_start + w];
+        let u_row = &u_plane[u_start..u_start + half_w];
+        let v_row = &v_plane[v_start..v_start + half_w];
 
         for pair in 0..half_w {
             let x = pair * 2;
@@ -96,20 +125,26 @@ pub fn uyvy_to_i420_letterbox(
     src_h: usize,
     dst: &mut I420Frame,
 ) {
-    if src_w == 0 || src_h == 0 || src.is_empty() {
+    if src_w < 2 || src_h == 0 || src_stride == 0 || src.is_empty() || dst.width < 2 || dst.height < 2 {
         dst.fill_black();
         return;
     }
+
+    let dst_uv_w = dst.uv_width();
 
     // Fast path: exact dimensions
     if src_w == dst.width && src_h == dst.height {
         let half_w = src_w / 2;
         for row in 0..src_h {
-            let s_row = &src[row * src_stride..];
+            let row_start = row.saturating_mul(src_stride);
+            if row_start >= src.len() {
+                break;
+            }
+            let s_row = &src[row_start..];
             let y_row = &mut dst.y[row * dst.width..(row + 1) * dst.width];
             let uv_write = (row & 1) == 0;
             let uv_row_idx = row / 2;
-            let uv_base = uv_row_idx * half_w;
+            let uv_base = uv_row_idx * dst_uv_w;
 
             for pair in 0..half_w {
                 let s = pair * 4;
@@ -122,13 +157,15 @@ pub fn uyvy_to_i420_letterbox(
                 let y1 = s_row[s + 3];
                 y_row[pair * 2] = y0;
                 y_row[pair * 2 + 1] = y1;
-                if uv_write {
-                    dst.u[uv_base + pair] = u;
-                    dst.v[uv_base + pair] = v;
-                } else {
-                    // Average top & bottom chroma samples for cleaner 4:2:0 subsampling
-                    dst.u[uv_base + pair] = ((dst.u[uv_base + pair] as u16 + u as u16) >> 1) as u8;
-                    dst.v[uv_base + pair] = ((dst.v[uv_base + pair] as u16 + v as u16) >> 1) as u8;
+                if uv_base + pair < dst.u.len() {
+                    if uv_write {
+                        dst.u[uv_base + pair] = u;
+                        dst.v[uv_base + pair] = v;
+                    } else {
+                        // Average top & bottom chroma samples for cleaner 4:2:0 subsampling
+                        dst.u[uv_base + pair] = ((dst.u[uv_base + pair] as u16 + u as u16) >> 1) as u8;
+                        dst.v[uv_base + pair] = ((dst.v[uv_base + pair] as u16 + v as u16) >> 1) as u8;
+                    }
                 }
             }
         }
@@ -138,17 +175,23 @@ pub fn uyvy_to_i420_letterbox(
     // Letterbox math preserving aspect ratio
     dst.fill_black();
     let (fit_w, fit_h, off_x, off_y) = compute_letterbox_rect(src_w, src_h, dst.width, dst.height);
-    let fit_w_even = fit_w & !1;
-    let off_x_even = off_x & !1;
-    let off_y_even = off_y & !1;
+    let fit_w_even = (fit_w & !1).max(2).min(dst.width);
+    let off_x_even = (off_x & !1).min(dst.width.saturating_sub(fit_w_even));
+    let off_y_even = (off_y & !1).min(dst.height.saturating_sub(fit_h));
 
     for dy in 0..fit_h {
         let sy = (dy * src_h) / fit_h;
-        let s_row = &src[sy * src_stride..];
+        let row_start = sy.saturating_mul(src_stride);
+        if row_start >= src.len() {
+            continue;
+        }
+        let s_row = &src[row_start..];
         let target_y = off_y_even + dy;
-        let y_row = &mut dst.y[target_y * dst.width..];
+        if target_y >= dst.height {
+            break;
+        }
+        let y_row = &mut dst.y[target_y * dst.width..(target_y + 1) * dst.width];
         let uv_row = target_y / 2;
-        let half_dst_w = dst.width / 2;
 
         for dx in (0..fit_w_even).step_by(2) {
             let sx = ((dx * src_w) / fit_w_even) & !1;
@@ -157,12 +200,17 @@ pub fn uyvy_to_i420_letterbox(
                 break;
             }
             let tx = off_x_even + dx;
+            if tx + 1 >= y_row.len() {
+                break;
+            }
             y_row[tx] = s_row[s + 1];
             y_row[tx + 1] = s_row[s + 3];
             if (dy & 1) == 0 {
-                let uv_idx = uv_row * half_dst_w + tx / 2;
-                dst.u[uv_idx] = s_row[s];
-                dst.v[uv_idx] = s_row[s + 2];
+                let uv_idx = uv_row * dst_uv_w + tx / 2;
+                if uv_idx < dst.u.len() {
+                    dst.u[uv_idx] = s_row[s];
+                    dst.v[uv_idx] = s_row[s + 2];
+                }
             }
         }
     }
@@ -177,23 +225,30 @@ pub fn rgba_to_i420_letterbox(
     is_bgra: bool,
     dst: &mut I420Frame,
 ) {
-    if src_w == 0 || src_h == 0 || src.is_empty() {
+    if src_w == 0 || src_h == 0 || src_stride == 0 || src.is_empty() || dst.width < 2 || dst.height < 2 {
         dst.fill_black();
         return;
     }
 
     dst.fill_black();
     let (fit_w, fit_h, off_x, off_y) = compute_letterbox_rect(src_w, src_h, dst.width, dst.height);
-    let fit_w_even = fit_w & !1;
-    let off_x_even = off_x & !1;
-    let off_y_even = off_y & !1;
-    let half_dst_w = dst.width / 2;
+    let fit_w_even = (fit_w & !1).max(2).min(dst.width);
+    let off_x_even = (off_x & !1).min(dst.width.saturating_sub(fit_w_even));
+    let off_y_even = (off_y & !1).min(dst.height.saturating_sub(fit_h));
+    let dst_uv_w = dst.uv_width();
 
     for dy in 0..fit_h {
         let sy = (dy * src_h) / fit_h;
-        let s_row = &src[sy * src_stride..];
+        let row_start = sy.saturating_mul(src_stride);
+        if row_start >= src.len() {
+            continue;
+        }
+        let s_row = &src[row_start..];
         let target_y = off_y_even + dy;
-        let y_row = &mut dst.y[target_y * dst.width..];
+        if target_y >= dst.height {
+            break;
+        }
+        let y_row = &mut dst.y[target_y * dst.width..(target_y + 1) * dst.width];
         let uv_row = target_y / 2;
 
         for dx in 0..fit_w_even {
@@ -208,16 +263,18 @@ pub fn rgba_to_i420_letterbox(
                 (s_row[p] as i32, s_row[p + 1] as i32, s_row[p + 2] as i32)
             };
 
-            // BT.709 limited range (Y: 16..235, U/V: 16..240)
+            // BT.709 limited range (Y: 16..235, U/V: 16..240; neutral gray -> U=V=128)
             let y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
             y_row[off_x_even + dx] = y.clamp(16, 235) as u8;
 
             if (dy & 1) == 0 && (dx & 1) == 0 {
-                let u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
+                let u = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
                 let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-                let uv_idx = uv_row * half_dst_w + (off_x_even + dx) / 2;
-                dst.u[uv_idx] = u.clamp(16, 240) as u8;
-                dst.v[uv_idx] = v.clamp(16, 240) as u8;
+                let uv_idx = uv_row * dst_uv_w + (off_x_even + dx) / 2;
+                if uv_idx < dst.u.len() {
+                    dst.u[uv_idx] = u.clamp(16, 240) as u8;
+                    dst.v[uv_idx] = v.clamp(16, 240) as u8;
+                }
             }
         }
     }
@@ -230,22 +287,30 @@ pub fn rgb24_to_i420_letterbox(
     src_h: usize,
     dst: &mut I420Frame,
 ) {
-    if src_w == 0 || src_h == 0 || src.len() < src_w * src_h * 3 {
+    if src_w == 0
+        || src_h == 0
+        || dst.width < 2
+        || dst.height < 2
+        || src.len() < src_w.saturating_mul(src_h).saturating_mul(3)
+    {
         dst.fill_black();
         return;
     }
 
     dst.fill_black();
     let (fit_w, fit_h, off_x, off_y) = compute_letterbox_rect(src_w, src_h, dst.width, dst.height);
-    let fit_w_even = fit_w & !1;
-    let off_x_even = off_x & !1;
-    let off_y_even = off_y & !1;
-    let half_dst_w = dst.width / 2;
+    let fit_w_even = (fit_w & !1).max(2).min(dst.width);
+    let off_x_even = (off_x & !1).min(dst.width.saturating_sub(fit_w_even));
+    let off_y_even = (off_y & !1).min(dst.height.saturating_sub(fit_h));
+    let dst_uv_w = dst.uv_width();
 
     for dy in 0..fit_h {
         let sy = (dy * src_h) / fit_h;
         let target_y = off_y_even + dy;
-        let y_row = &mut dst.y[target_y * dst.width..];
+        if target_y >= dst.height {
+            break;
+        }
+        let y_row = &mut dst.y[target_y * dst.width..(target_y + 1) * dst.width];
         let uv_row = target_y / 2;
 
         for dx in 0..fit_w_even {
@@ -259,11 +324,13 @@ pub fn rgb24_to_i420_letterbox(
             y_row[off_x_even + dx] = y.clamp(16, 235) as u8;
 
             if (dy & 1) == 0 && (dx & 1) == 0 {
-                let u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
+                let u = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
                 let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-                let uv_idx = uv_row * half_dst_w + (off_x_even + dx) / 2;
-                dst.u[uv_idx] = u.clamp(16, 240) as u8;
-                dst.v[uv_idx] = v.clamp(16, 240) as u8;
+                let uv_idx = uv_row * dst_uv_w + (off_x_even + dx) / 2;
+                if uv_idx < dst.u.len() {
+                    dst.u[uv_idx] = u.clamp(16, 240) as u8;
+                    dst.v[uv_idx] = v.clamp(16, 240) as u8;
+                }
             }
         }
     }
@@ -280,18 +347,19 @@ pub fn compute_letterbox_rect(
     let dst_ratio = dst_w as f64 / dst_h as f64;
     if src_ratio > dst_ratio {
         let fit_w = dst_w;
-        let fit_h = ((dst_w as f64 / src_ratio).round() as usize).clamp(2, dst_h);
+        let fit_h = ((dst_w as f64 / src_ratio).round() as usize).clamp(2.min(dst_h), dst_h);
         let off_y = (dst_h - fit_h) / 2;
         (fit_w, fit_h, 0, off_y)
     } else {
         let fit_h = dst_h;
-        let fit_w = ((dst_h as f64 * src_ratio).round() as usize).clamp(2, dst_w);
+        let fit_w = ((dst_h as f64 * src_ratio).round() as usize).clamp(2.min(dst_w), dst_w);
         let off_x = (dst_w - fit_w) / 2;
         (fit_w, fit_h, off_x, 0)
     }
 }
 
 /// Scales/letterboxes an I420 frame from `(src_w, src_h)` to a packed UYVY buffer of `(dst_w, dst_h)`.
+#[allow(clippy::too_many_arguments)]
 pub fn i420_to_uyvy_letterbox(
     y_plane: &[u8],
     y_stride: usize,
@@ -312,37 +380,53 @@ pub fn i420_to_uyvy_letterbox(
         return;
     }
 
-    if src_w == 0 || src_h == 0 {
-        *out = black_uyvy_frame(dst_w, dst_h);
+    let dw = dst_w & !1;
+    out.resize(dw * dst_h * 2, 0);
+    fill_black_uyvy(out);
+
+    if src_w == 0 || src_h == 0 || dw < 2 || dst_h == 0 || y_stride == 0 || u_stride == 0 || v_stride == 0 {
         return;
     }
 
-    out.resize(dst_w * dst_h * 2, 0);
-    for chunk in out.chunks_exact_mut(4) {
-        chunk[0] = 0x80;
-        chunk[1] = 0x10;
-        chunk[2] = 0x80;
-        chunk[3] = 0x10;
-    }
-
-    let (fit_w, fit_h, off_x, off_y) = compute_letterbox_rect(src_w, src_h, dst_w, dst_h);
-    let fit_w_even = fit_w & !1;
-    let off_x_even = off_x & !1;
-    let out_stride = dst_w * 2;
+    let (fit_w, fit_h, off_x, off_y) = compute_letterbox_rect(src_w, src_h, dw, dst_h);
+    let fit_w_even = (fit_w & !1).max(2).min(dw);
+    let off_x_even = (off_x & !1).min(dw.saturating_sub(fit_w_even));
+    let off_y_clamped = off_y.min(dst_h.saturating_sub(fit_h));
+    let out_stride = dw * 2;
 
     for dy in 0..fit_h {
         let sy = (dy * src_h) / fit_h;
         let suv_y = sy / 2;
-        let y_row = &y_plane[sy * y_stride..];
-        let u_row = &u_plane[suv_y * u_stride..];
-        let v_row = &v_plane[suv_y * v_stride..];
-        let dst_row = &mut out[(off_y + dy) * out_stride..];
+        let y_start = sy.saturating_mul(y_stride);
+        let u_start = suv_y.saturating_mul(u_stride);
+        let v_start = suv_y.saturating_mul(v_stride);
+        if y_start >= y_plane.len() || u_start >= u_plane.len() || v_start >= v_plane.len() {
+            continue;
+        }
+        let y_row = &y_plane[y_start..];
+        let u_row = &u_plane[u_start..];
+        let v_row = &v_plane[v_start..];
+        let target_y = off_y_clamped + dy;
+        if target_y >= dst_h {
+            break;
+        }
+        let dst_row = &mut out[target_y * out_stride..(target_y + 1) * out_stride];
 
         for dx in (0..fit_w_even).step_by(2) {
             let sx0 = (dx * src_w) / fit_w_even;
-            let sx1 = ((dx + 1) * src_w) / fit_w_even;
+            let sx1 = (((dx + 1) * src_w) / fit_w_even).min(src_w.saturating_sub(1));
             let suv_x = sx0 / 2;
+            if sx0 >= y_row.len()
+                || sx1 >= y_row.len()
+                || suv_x >= u_row.len()
+                || suv_x >= v_row.len()
+            {
+                break;
+            }
             let o = (off_x_even + dx) * 2;
+            if o + 3 >= dst_row.len() {
+                break;
+            }
             dst_row[o] = u_row[suv_x];
             dst_row[o + 1] = y_row[sx0];
             dst_row[o + 2] = v_row[suv_x];
@@ -383,6 +467,35 @@ mod tests {
         assert_eq!(back.y, y);
         assert_eq!(back.u, u);
         assert_eq!(back.v, v);
+    }
+
+    #[test]
+    fn truncated_and_odd_inputs_never_panic() {
+        let mut dst = I420Frame::new(16, 10);
+        // Truncated UYVY buffer with oversized stride
+        uyvy_to_i420_letterbox(&[0x80, 0x10, 0x80, 0x10], 1024, 16, 10, &mut dst);
+        rgba_to_i420_letterbox(&[255, 255, 255, 255], 1024, 15, 9, false, &mut dst);
+
+        // Odd source dimensions into even UYVY
+        let odd_y = vec![128u8; 15 * 9];
+        let odd_uv = vec![128u8; 8 * 5];
+        let mut out = Vec::new();
+        i420_to_uyvy_letterbox(&odd_y, 15, &odd_uv, 8, &odd_uv, 8, 15, 9, 16, 10, &mut out);
+        assert_eq!(out.len(), 16 * 10 * 2);
+
+        // Truncated I420 planes fall back cleanly
+        i420_to_uyvy(&[16u8; 4], 8, &[128u8; 1], 4, &[128u8; 1], 4, 8, 4, &mut out);
+        assert_eq!(out.len(), 8 * 4 * 2);
+    }
+
+    #[test]
+    fn rgb_white_maps_to_neutral_bt709_chroma() {
+        let mut dst = I420Frame::new(4, 2);
+        let white = vec![255u8; 4 * 2 * 3];
+        rgb24_to_i420_letterbox(&white, 4, 2, &mut dst);
+        assert_eq!(dst.y[0], 235);
+        assert_eq!(dst.u[0], 128);
+        assert_eq!(dst.v[0], 128);
     }
 
     #[test]
