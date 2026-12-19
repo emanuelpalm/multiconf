@@ -4,27 +4,54 @@ Connects two physical conference venues (**Venue A** and **Venue B**) and one **
 
 ## Monorepo Layout
 
+- `justfile` & `scripts/` — One-command local dev, build, virtual venue, and test workflows (with automatic Linux Clang 21+ detection).
 - `deploy/` — Hetzner single-VM Docker Compose stack (`docker-compose.yml`, `caddy.yaml`, `livekit.yaml`, `.env.example`) plus local dev LiveKit stack (`docker-compose.dev.yml`).
 - `server/` — Hono (Node.js 22 + TypeScript) control plane: signed HTTP-only cookie auth, API-key token minting (`livekit-server-sdk`), LiveKit Room Metadata routing state machine, static SPA hosting, and unit tests.
-- `web/` — Vue 3 + Vite + TypeScript + Tailwind v4 SPA dashboard: low-res simulcast previews, 60 fps Web Audio API dBFS VU meters with peak hold, private cue monitor toggle, orchestrator-only routing controls, and auto-reconnect.
+- `web/` — Vue 3 + Vite + TypeScript + Tailwind v4 SPA dashboard: low-res simulcast previews, 60 fps Web Audio API dBFS VU meters with peak hold, private cue monitor toggle, orchestrator-only routing controls, auto-reconnect, and a dev-only in-browser Virtual Venues simulator.
 - `client/` — Unified Rust desktop client (`gpui-kit` + `livekit` + `grafton-ndi` + `cpal` + `ringbuf` + `nokhwa`) supporting `venue-a`, `venue-b`, and `obs-bridge` modes on Linux and Windows 11.
 
 ## Quick Start (Local Development)
 
-### 1. Start local LiveKit SFU
+Requires Docker (for LiveKit SFU), Node.js 22+, and [`just`](https://github.com/casey/just). Rust + Clang 21+ (on Linux) are only needed when building or running the native desktop client.
 
 ```bash
-docker compose -f deploy/docker-compose.dev.yml up -d
+# 1. Install JS dependencies and check local prerequisites
+just setup
+
+# 2. Fast dev mode (LiveKit SFU + Hono server + Vite HMR — no Rust build needed)
+just dev
 ```
 
-### 2. Run Hono Control Server
+Open `http://localhost:5173`, use the **Dev Quick Sign-In** buttons (`admin` / `view`), and click **Start All** in the **Virtual Venues (Dev Only)** panel to stream synthetic 720p color bars + modulated audio into LiveKit with protocol-accurate EchoGuard auto-mute. Both the quick sign-in buttons and Virtual Venues panel (along with `POST /api/dev/venue-token`) are automatically disabled and excluded from production builds.
+
+### Headless Rust Virtual Venues & Desktop Client
+
+To exercise the real Rust `conf-client` WebRTC pipeline locally:
 
 ```bash
-cd server
-npm install
-npm test
-npm run dev
+# Full stack: LiveKit + server + web + headless Rust virtual venues (venue-a & venue-b)
+just dev-full
+
+# Or attach headless Rust virtual venues to an already-running `just dev` session
+just venues
+
+# Launch a single headless virtual venue or the full GUI client in dev mode
+just venue venue-a
+just client venue-a
+just client obs-bridge
 ```
+
+When running `conf-client` directly, `--dev` applies clean local defaults (`--no-config`, `http://127.0.0.1:3000`, matching dev API key, `--video-source test-pattern`, `--test-tone`, `--auto-connect`, plus `--no-audio-io` when `--headless` so virtual venues never open host speakers/mics):
+
+```bash
+cd client
+# Headless virtual venue (builds fast without GPUI-kit)
+CC=clang-21 CXX=clang++-21 cargo run --no-default-features -- --dev --headless --mode venue-a
+# Full GUI client connected to local dev server
+CC=clang-21 CXX=clang++-21 cargo run -- --dev --mode venue-a
+```
+
+Pass `--config <path>` or `--no-config` to isolate config files, `--no-audio-io` to skip host `cpal` devices, `--test-tone` to enable synthetic modulated audio, or `--force-relay` to test TURN/TLS TCP fallback.
 
 Default dev credentials (when `NODE_ENV !== "production"`):
 - Orchestrator password: `admin`
@@ -33,31 +60,12 @@ Default dev credentials (when `NODE_ENV !== "production"`):
 - Venue B API key: `venue-b-dev-key`
 - OBS Bridge API key: `obs-dev-key`
 
-### 3. Run Vue 3 Dashboard (HMR)
+### Common `just` Commands
 
-```bash
-cd web
-npm install
-npm run dev
-```
+- `just check-web-server` — run server tests, TS/Vue typechecks, and production web/server builds.
+- `just check` — run `check-web-server` plus Rust client unit tests (`cargo test --no-default-features`).
+- `just livekit-down` — stop the local LiveKit dev container.
 
-Open `http://localhost:5173`. Production build outputs to `web/dist/` and is served directly by `server/`.
-
-### 4. Run Rust Client (Venue A, Venue B, OBS Bridge)
-
-On Linux, `libwebrtc` (`webrtc-sys`) requires Clang 21+ to compile against its hermetic `libc++`. On Ubuntu 24.04, install `clang-21` from `apt.llvm.org` and pass `CC=clang-21 CXX=clang++-21`:
-
-```bash
-cd client
-# Venue A (Test Pattern)
-CC=clang-21 CXX=clang++-21 cargo run -- --mode venue-a --server-url http://127.0.0.1:3000 --api-key venue-a-dev-key --auto-connect
-# Venue B (Test Pattern)
-CC=clang-21 CXX=clang++-21 cargo run -- --mode venue-b --server-url http://127.0.0.1:3000 --api-key venue-b-dev-key --auto-connect
-# OBS Bridge
-CC=clang-21 CXX=clang++-21 cargo run -- --mode obs-bridge --server-url http://127.0.0.1:3000 --api-key obs-dev-key --auto-connect
-```
-
-Pass `--headless` for display-less CI or loopback testing, or `--force-relay` to test TURN/TLS TCP fallback.
 
 ## Production Deployment (Single Hetzner VM)
 

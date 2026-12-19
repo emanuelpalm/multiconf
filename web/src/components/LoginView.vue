@@ -1,23 +1,30 @@
 <script setup lang="ts">
 import { Lock, Radio } from "lucide-vue-next";
-import { ref } from "vue";
+import { defineAsyncComponent, ref } from "vue";
 import { useConferenceStore } from "../stores/conference";
 
+const DevQuickLogin = import.meta.env.DEV
+  ? defineAsyncComponent(() => import("./DevQuickLogin.vue"))
+  : null;
 const store = useConferenceStore();
 const password = ref("");
 const submitting = ref(false);
 
-async function onSubmit() {
-  if (!password.value || submitting.value) return;
+async function submitPassword(pw: string) {
+  if (!pw || submitting.value) return;
   submitting.value = true;
   try {
-    const ok = await store.login(password.value);
+    const ok = await store.login(pw);
     if (!ok) {
       password.value = "";
     }
   } finally {
     submitting.value = false;
   }
+}
+
+async function onSubmit() {
+  await submitPassword(password.value);
 }
 </script>
 
@@ -79,6 +86,13 @@ async function onSubmit() {
           {{ submitting ? "Signing in..." : "Sign In" }}
         </button>
       </form>
+
+      <component
+        :is="DevQuickLogin"
+        v-if="DevQuickLogin"
+        :submitting="submitting"
+        @quick-login="submitPassword"
+      />
     </div>
   </div>
 </template>

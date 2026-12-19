@@ -78,6 +78,27 @@ struct Cli {
     #[arg(long)]
     video_source: Option<String>,
 
+    /// Enable synthetic test tone audio when using the test-pattern video source
+    #[arg(long)]
+    test_tone: bool,
+
+    /// Disable host cpal audio input/output devices (useful for headless virtual venues)
+    #[arg(long)]
+    no_audio_io: bool,
+
+    /// Custom TOML config file path (overrides OS default location)
+    #[arg(long)]
+    config: Option<std::path::PathBuf>,
+
+    /// Ignore persisted config.toml and start from built-in defaults
+    #[arg(long)]
+    no_config: bool,
+
+    /// Local dev preset: clean defaults, http://127.0.0.1:3000, matching dev API key,
+    /// test pattern + test tone, auto-connect (and --no-audio-io when headless)
+    #[arg(long)]
+    dev: bool,
+
     /// Auto-connect on launch
     #[arg(long)]
     auto_connect: bool,
@@ -89,6 +110,63 @@ struct Cli {
     /// Run headless without opening a GPUI-kit window (for CI / Linux loopback testing)
     #[arg(long)]
     headless: bool,
+}
+
+fn apply_cli_overrides(mut cfg: ClientConfig, cli: &Cli, run_headless: bool) -> anyhow::Result<ClientConfig> {
+    if let Some(ref m) = cli.mode {
+        if let Some(mode) = OperatingMode::parse(m) {
+            cfg.mode = mode;
+        } else {
+            anyhow::bail!("Invalid --mode '{m}'. Expected: venue-a, venue-b, or obs-bridge");
+        }
+    }
+
+    if cli.dev {
+        cfg.server_url = crate::config::DEFAULT_SERVER_URL.to_string();
+        cfg.api_key = cfg.mode.default_dev_api_key().to_string();
+        cfg.auto_connect = true;
+        if cfg.mode != OperatingMode::ObsBridge {
+            cfg.video_source_kind = VideoSourceKind::TestPattern;
+            cfg.test_pattern_tone = true;
+            if run_headless {
+                cfg.no_audio_io = true;
+            }
+        }
+    }
+
+    if let Some(ref url) = cli.server_url {
+        cfg.server_url = url.clone();
+    }
+    if let Some(ref key) = cli.api_key {
+        cfg.api_key = key.clone();
+    }
+    if let Some(ref ndi_out) = cli.ndi_out {
+        cfg.ndi_output_name = ndi_out.clone();
+    }
+    if let Some(ref src) = cli.video_source {
+        cfg.video_source_kind = match src.to_ascii_lowercase().as_str() {
+            "ndi" => VideoSourceKind::Ndi,
+            "os-camera" | "camera" | "cam" => VideoSourceKind::OsCamera,
+            "test-pattern" | "test" => VideoSourceKind::TestPattern,
+            _ => anyhow::bail!(
+                "Invalid --video-source '{src}'. Expected: ndi, os-camera, test-pattern"
+            ),
+        };
+    }
+    if cli.test_tone {
+        cfg.test_pattern_tone = true;
+    }
+    if cli.no_audio_io {
+        cfg.no_audio_io = true;
+    }
+    if cli.auto_connect {
+        cfg.auto_connect = true;
+    }
+    if cli.force_relay {
+        cfg.force_relay = true;
+    }
+
+    Ok(cfg)
 }
 
 fn refresh_devices(state: &Arc<AppState>, ndi: &Option<Arc<grafton_ndi::Ndi>>) {
@@ -144,50 +222,30 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let run_headless = cli.headless || !cfg!(feature = "gui");
 
-    let mut cfg = match ClientConfig::load_default() {
-        Ok(c) => c,
-        Err(err) => {
-            warn!("Failed to load config.toml ({err}); using defaults");
-            ClientConfig::default()
+    let base_cfg = if cli.no_config || (cli.dev && cli.config.is_none()) {
+        ClientConfig::default()
+    } else if let Some(ref path) = cli.config {
+        match ClientConfig::load_from(path) {
+            Ok(c) => c,
+            Err(err) => {
+                warn!("Failed to load config {} ({err}); using defaults", path.display());
+                ClientConfig::default()
+            }
+        }
+    } else {
+        match ClientConfig::load_default() {
+            Ok(c) => c,
+            Err(err) => {
+                warn!("Failed to load config.toml ({err}); using defaults");
+                ClientConfig::default()
+            }
         }
     };
 
-    // Apply CLI overrides
-    if let Some(ref m) = cli.mode {
-        if let Some(mode) = OperatingMode::parse(m) {
-            cfg.mode = mode;
-        } else {
-            anyhow::bail!("Invalid --mode '{m}'. Expected: venue-a, venue-b, or obs-bridge");
-        }
-    }
-    if let Some(url) = cli.server_url {
-        cfg.server_url = url;
-    }
-    if let Some(key) = cli.api_key {
-        cfg.api_key = key;
-    }
-    if let Some(ndi_out) = cli.ndi_out {
-        cfg.ndi_output_name = ndi_out;
-    }
-    if let Some(ref src) = cli.video_source {
-        cfg.video_source_kind = match src.to_ascii_lowercase().as_str() {
-            "ndi" => VideoSourceKind::Ndi,
-            "os-camera" | "camera" | "cam" => VideoSourceKind::OsCamera,
-            "test-pattern" | "test" => VideoSourceKind::TestPattern,
-            _ => anyhow::bail!(
-                "Invalid --video-source '{src}'. Expected: ndi, os-camera, test-pattern"
-            ),
-        };
-    }
-    if cli.auto_connect {
-        cfg.auto_connect = true;
-    }
-    if cli.force_relay {
-        cfg.force_relay = true;
-    }
-
-    let run_headless = cli.headless || !cfg!(feature = "gui");
+    let cfg = apply_cli_overrides(base_cfg, &cli, run_headless)?;
+    let skip_hw_probe = run_headless && cfg.no_audio_io && cfg.video_source_kind == VideoSourceKind::TestPattern;
     let auto_start = cfg.auto_connect || run_headless;
     let app_state = AppState::new(cfg);
 
@@ -211,12 +269,14 @@ fn main() -> anyhow::Result<()> {
                 .expect("Failed to initialize Tokio runtime");
 
             rt.block_on(async move {
-                // Initial device enumeration off the UI thread
-                let init_state = Arc::clone(&bg_state);
-                let init_ndi = bg_ndi.clone();
-                tokio::task::spawn_blocking(move || {
-                    refresh_devices(&init_state, &init_ndi);
-                });
+                // Initial device enumeration off the UI thread (skipped for pure synthetic headless venues)
+                if !skip_hw_probe {
+                    let init_state = Arc::clone(&bg_state);
+                    let init_ndi = bg_ndi.clone();
+                    tokio::task::spawn_blocking(move || {
+                        refresh_devices(&init_state, &init_ndi);
+                    });
+                }
 
                 // In headless mode, wire OS SIGINT/SIGTERM directly to UiCommand::Shutdown
                 if run_headless {
@@ -321,4 +381,55 @@ fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_preset_configures_headless_virtual_venue() {
+        let cli = Cli::try_parse_from(["conf-client", "--dev", "--mode", "venue-b", "--headless"])
+            .unwrap();
+        let cfg = apply_cli_overrides(ClientConfig::default(), &cli, true).unwrap();
+        assert_eq!(cfg.mode, OperatingMode::VenueB);
+        assert_eq!(cfg.server_url, crate::config::DEFAULT_SERVER_URL);
+        assert_eq!(cfg.api_key, "venue-b-dev-key");
+        assert_eq!(cfg.video_source_kind, VideoSourceKind::TestPattern);
+        assert!(cfg.test_pattern_tone);
+        assert!(cfg.no_audio_io);
+        assert!(cfg.auto_connect);
+    }
+
+    #[test]
+    fn explicit_flags_override_dev_preset() {
+        let cli = Cli::try_parse_from([
+            "conf-client",
+            "--dev",
+            "--mode",
+            "venue-a",
+            "--server-url",
+            "http://127.0.0.1:4000",
+            "--api-key",
+            "custom-key",
+            "--video-source",
+            "os-camera",
+        ])
+        .unwrap();
+        let cfg = apply_cli_overrides(ClientConfig::default(), &cli, false).unwrap();
+        assert_eq!(cfg.server_url, "http://127.0.0.1:4000");
+        assert_eq!(cfg.api_key, "custom-key");
+        assert_eq!(cfg.video_source_kind, VideoSourceKind::OsCamera);
+        assert!(!cfg.no_audio_io);
+    }
+
+    #[test]
+    fn dev_preset_for_obs_bridge_uses_obs_key() {
+        let cli = Cli::try_parse_from(["conf-client", "--dev", "--mode", "obs-bridge"]).unwrap();
+        let cfg = apply_cli_overrides(ClientConfig::default(), &cli, true).unwrap();
+        assert_eq!(cfg.mode, OperatingMode::ObsBridge);
+        assert_eq!(cfg.api_key, "obs-dev-key");
+        assert!(cfg.auto_connect);
+        assert!(!cfg.no_audio_io);
+    }
 }

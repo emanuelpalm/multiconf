@@ -294,5 +294,65 @@ export function createApiRoutes(
     }
   });
 
+  if (!config.isProduction) {
+    api.post("/dev/venue-token", async (c) => {
+      if (!verifyCsrfOrigin(c, config)) {
+        return c.json({ error: "Forbidden: invalid origin" }, 403);
+      }
+
+      const session = await getWebSession(c, config, revocations);
+      if (!session) {
+        return c.json({ error: "Unauthorized" }, 401);
+      }
+
+      let body: { venueId?: unknown };
+      try {
+        body = (await c.req.json()) as { venueId?: unknown };
+      } catch {
+        return c.json({ error: "Invalid JSON body" }, 400);
+      }
+
+      if (typeof body.venueId !== "string" || !config.venues.includes(body.venueId)) {
+        return c.json(
+          {
+            error: `Invalid venueId. Allowed: ${config.venues.join(", ")}`,
+          },
+          400,
+        );
+      }
+
+      const venueId = body.venueId;
+      try {
+        const currentState = await withStateLock(() => syncFromLiveKitLocked());
+        const token = await livekit.createToken({
+          identity: venueId,
+          name: venueId,
+          canPublish: true,
+          canSubscribe: true,
+          canPublishData: false,
+        });
+
+        return c.json({
+          token,
+          livekitUrl: config.publicLivekitUrl,
+          roomName: config.roomName,
+          identity: venueId,
+          role: "venue",
+          venues: config.venues,
+          state: currentState,
+        });
+      } catch (err) {
+        console.error("[/api/dev/venue-token] Error:", err);
+        return c.json(
+          {
+            error: "LiveKit unavailable",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          502,
+        );
+      }
+    });
+  }
+
   return api;
 }

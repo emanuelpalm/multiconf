@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ConnectionState } from "livekit-client";
 import { AlertTriangle, LogOut, Radio, RefreshCw, Volume2 } from "lucide-vue-next";
-import { computed, onMounted } from "vue";
+import { computed, defineAsyncComponent, onMounted } from "vue";
 import {
   attachAutoplayResumeListeners,
   useGlobalAudioState,
@@ -9,6 +9,11 @@ import {
 import { useConferenceStore } from "../stores/conference";
 import ControlBar from "./ControlBar.vue";
 import VenueCard from "./VenueCard.vue";
+
+const isDev = import.meta.env.DEV;
+const DevVirtualVenuesPanel = isDev
+  ? defineAsyncComponent(() => import("./DevVirtualVenuesPanel.vue"))
+  : null;
 
 const store = useConferenceStore();
 const { isAudioSuspended, resumeSharedAudioContext } = useGlobalAudioState();
@@ -142,6 +147,8 @@ function handleSelectVenue(venueId: string) {
       </div>
 
       <ControlBar />
+
+      <component :is="DevVirtualVenuesPanel" v-if="isDev && DevVirtualVenuesPanel" />
     </main>
   </div>
 </template>

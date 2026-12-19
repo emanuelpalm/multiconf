@@ -475,18 +475,22 @@ async fn run_active_session(
             }
         }
     } else {
-        // Venue mode: local cpal output + single NDI output
-        let (p_cpal, c_cpal) = create_audio_ring(AUDIO_RING_CAPACITY);
-        *cpal_out_prod.lock().unwrap_or_else(|e| e.into_inner()) = Some(p_cpal);
+        // Venue mode: local cpal output (unless --no-audio-io) + single NDI output
+        if !cfg.no_audio_io {
+            let (p_cpal, c_cpal) = create_audio_ring(AUDIO_RING_CAPACITY);
+            *cpal_out_prod.lock().unwrap_or_else(|e| e.into_inner()) = Some(p_cpal);
 
-        let (out_handle, out_warn) = open_audio_output(
-            &cfg.audio_output_device,
-            c_cpal,
-            Arc::clone(&delay_ms_atomic),
-            Arc::clone(&playback_flag),
-        );
-        audio_out_handle = out_handle;
-        audio_out_warn = out_warn;
+            let (out_handle, out_warn) = open_audio_output(
+                &cfg.audio_output_device,
+                c_cpal,
+                Arc::clone(&delay_ms_atomic),
+                Arc::clone(&playback_flag),
+            );
+            audio_out_handle = out_handle;
+            audio_out_warn = out_warn;
+        } else {
+            info!("Host audio I/O disabled (--no-audio-io)");
+        }
 
         let (p_ndi, c_ndi) = create_audio_ring(AUDIO_RING_CAPACITY);
         *venue_ndi_audio_prod
@@ -628,8 +632,8 @@ async fn run_active_session(
             local_threads.push(vh);
         }
 
-        // Start cpal mic input capture (unless synthetic test tone is active)
-        if !active_use_tone {
+        // Start cpal mic input capture (unless synthetic test tone or --no-audio-io is active)
+        if !active_use_tone && !cfg.no_audio_io {
             let (in_prod, in_cons) = create_audio_ring(AUDIO_RING_CAPACITY);
             *in_cons_shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(in_cons);
             let (in_handle, in_warn) = open_audio_input(
@@ -881,7 +885,7 @@ async fn run_active_session(
                         && cur.test_pattern_tone;
                     use_tone_flag.store(want_tone, Ordering::Relaxed);
 
-                    if want_tone {
+                    if want_tone || cur.no_audio_io {
                         if audio_in_handle.is_some() || audio_in_warn.is_some() {
                             audio_in_handle = None;
                             *in_cons_shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -890,7 +894,7 @@ async fn run_active_session(
                             *write_lock(&state.audio_warning) =
                                 combine_warnings(&audio_in_warn, &audio_out_warn);
                         }
-                        active_use_tone = true;
+                        active_use_tone = want_tone;
                     } else {
                         let in_cfg_changed = active_use_tone
                             || cur.audio_input_device != active_audio_in_dev
@@ -930,34 +934,36 @@ async fn run_active_session(
                         }
                     }
 
-                    // Hot-reload audio output device + auto-recover on stream error
-                    let out_cfg_changed = cur.audio_output_device != active_audio_out_dev;
-                    let out_errored = audio_out_handle
-                        .as_ref()
-                        .is_some_and(|h| h.errored.load(Ordering::Relaxed));
-                    if out_cfg_changed {
-                        audio_out_retry.reset();
-                    }
-                    if out_cfg_changed || out_errored || audio_out_handle.is_none() {
-                        if audio_out_retry.should_attempt() {
-                            if out_errored {
-                                warn!("Audio output stream errored — reopening device...");
+                    // Hot-reload audio output device + auto-recover on stream error (unless --no-audio-io)
+                    if !cur.no_audio_io {
+                        let out_cfg_changed = cur.audio_output_device != active_audio_out_dev;
+                        let out_errored = audio_out_handle
+                            .as_ref()
+                            .is_some_and(|h| h.errored.load(Ordering::Relaxed));
+                        if out_cfg_changed {
+                            audio_out_retry.reset();
+                        }
+                        if out_cfg_changed || out_errored || audio_out_handle.is_none() {
+                            if audio_out_retry.should_attempt() {
+                                if out_errored {
+                                    warn!("Audio output stream errored — reopening device...");
+                                }
+                                drop(audio_out_handle.take());
+                                let (new_prod, new_cons) = create_audio_ring(AUDIO_RING_CAPACITY);
+                                *cpal_out_prod.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(new_prod);
+                                let (new_handle, new_warn) = open_audio_output(
+                                    &cur.audio_output_device,
+                                    new_cons,
+                                    Arc::clone(&delay_ms_atomic),
+                                    Arc::clone(&playback_flag),
+                                );
+                                audio_out_handle = new_handle;
+                                audio_out_warn = new_warn;
+                                active_audio_out_dev = cur.audio_output_device.clone();
+                                *write_lock(&state.audio_warning) =
+                                    combine_warnings(&audio_in_warn, &audio_out_warn);
                             }
-                            drop(audio_out_handle.take());
-                            let (new_prod, new_cons) = create_audio_ring(AUDIO_RING_CAPACITY);
-                            *cpal_out_prod.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(new_prod);
-                            let (new_handle, new_warn) = open_audio_output(
-                                &cur.audio_output_device,
-                                new_cons,
-                                Arc::clone(&delay_ms_atomic),
-                                Arc::clone(&playback_flag),
-                            );
-                            audio_out_handle = new_handle;
-                            audio_out_warn = new_warn;
-                            active_audio_out_dev = cur.audio_output_device.clone();
-                            *write_lock(&state.audio_warning) =
-                                combine_warnings(&audio_in_warn, &audio_out_warn);
                         }
                     }
                 }

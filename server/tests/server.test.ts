@@ -560,4 +560,55 @@ describe("conf-bridge control server", () => {
     expect(okRes.status).toBe(200);
     expect(((await okRes.json()) as RoutingState).activeVenue).toBe("hall-c");
   });
+
+  it("exposes POST /api/dev/venue-token only in non-production mode", async () => {
+    const devLk = makeMockLiveKit();
+    const devApp = createApp(makeTestConfig({ isProduction: false }), devLk);
+
+    // Unauthenticated rejected
+    const unauthRes = await devApp.request("/api/dev/venue-token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ venueId: "venue-a" }),
+    });
+    expect(unauthRes.status).toBe(401);
+
+    const cookie = extractCookie(
+      await devApp.request("/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "orch-secret" }),
+      }),
+    );
+
+    // Invalid venue rejected
+    const badVenueRes = await devApp.request("/api/dev/venue-token", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ venueId: "venue-z" }),
+    });
+    expect(badVenueRes.status).toBe(400);
+
+    // Valid venue issues publish-capable venue token
+    const okRes = await devApp.request("/api/dev/venue-token", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ venueId: "venue-b" }),
+    });
+    expect(okRes.status).toBe(200);
+    const body = (await okRes.json()) as Record<string, unknown>;
+    expect(body.identity).toBe("venue-b");
+    expect(body.role).toBe("venue");
+    expect(devLk.lastTokenParams?.canPublish).toBe(true);
+    expect(devLk.lastTokenParams?.canPublishData).toBe(false);
+
+    // Disabled completely (404) in production
+    const prodApp = createApp(makeTestConfig({ isProduction: true }), makeMockLiveKit());
+    const prodRes = await prodApp.request("/api/dev/venue-token", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ venueId: "venue-a" }),
+    });
+    expect(prodRes.status).toBe(404);
+  });
 });

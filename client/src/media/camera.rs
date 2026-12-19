@@ -21,23 +21,37 @@ pub fn list_camera_devices() -> Vec<String> {
     }
 }
 
+fn hash_venue_label(label: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in label.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(16777619);
+    }
+    h
+}
+
 /// Animated SMPTE-style color bar generator with a moving horizontal sweep bar
 /// for headless Linux testing and pre-event signal verification.
 pub struct TestPatternGenerator {
     frame_index: u64,
-    label_tint: u8,
+    palette_index: usize,
 }
 
 impl TestPatternGenerator {
     pub fn new(venue_label: &str) -> Self {
-        let label_tint = if venue_label.contains('b') || venue_label.contains('B') {
-            1 // Subtle tint marker so Venue A & Venue B are visually distinct
-        } else {
+        let lower = venue_label.to_ascii_lowercase();
+        let palette_index = if lower == "venue-a" {
             0
+        } else if lower == "venue-b" || lower.contains('b') {
+            1
+        } else if lower.contains('a') {
+            0
+        } else {
+            (hash_venue_label(&lower) as usize) % 4
         };
         Self {
             frame_index: 0,
-            label_tint,
+            palette_index,
         }
     }
 
@@ -47,27 +61,49 @@ impl TestPatternGenerator {
         }
 
         // Standard 8-bar SMPTE color bars in BT.709 limited-range YUV (Y, U, V)
-        const BARS_A: [(u8, u8, u8); 8] = [
-            (235, 128, 128), // White
-            (210, 16, 146),  // Yellow
-            (170, 166, 16),  // Cyan
-            (145, 54, 34),   // Green
-            (106, 202, 222), // Magenta
-            (81, 90, 240),   // Red
-            (41, 240, 110),  // Blue
-            (16, 128, 128),  // Black
+        const PALETTES: [[(u8, u8, u8); 8]; 4] = [
+            [
+                (235, 128, 128), // White
+                (210, 16, 146),  // Yellow
+                (170, 166, 16),  // Cyan
+                (145, 54, 34),   // Green
+                (106, 202, 222), // Magenta
+                (81, 90, 240),   // Red
+                (41, 240, 110),  // Blue
+                (16, 128, 128),  // Black
+            ],
+            [
+                (170, 166, 16),  // Cyan
+                (235, 128, 128), // White
+                (210, 16, 146),  // Yellow
+                (106, 202, 222), // Magenta
+                (145, 54, 34),   // Green
+                (41, 240, 110),  // Blue
+                (81, 90, 240),   // Red
+                (16, 128, 128),  // Black
+            ],
+            [
+                (145, 54, 34),   // Green
+                (170, 166, 16),  // Cyan
+                (235, 128, 128), // White
+                (81, 90, 240),   // Red
+                (210, 16, 146),  // Yellow
+                (106, 202, 222), // Magenta
+                (41, 240, 110),  // Blue
+                (16, 128, 128),  // Black
+            ],
+            [
+                (106, 202, 222), // Magenta
+                (145, 54, 34),   // Green
+                (41, 240, 110),  // Blue
+                (235, 128, 128), // White
+                (170, 166, 16),  // Cyan
+                (210, 16, 146),  // Yellow
+                (81, 90, 240),   // Red
+                (16, 128, 128),  // Black
+            ],
         ];
-        const BARS_B: [(u8, u8, u8); 8] = [
-            (170, 166, 16),  // Cyan
-            (235, 128, 128), // White
-            (210, 16, 146),  // Yellow
-            (106, 202, 222), // Magenta
-            (145, 54, 34),   // Green
-            (41, 240, 110),  // Blue
-            (81, 90, 240),   // Red
-            (16, 128, 128),  // Black
-        ];
-        let bars = if self.label_tint == 0 { &BARS_A } else { &BARS_B };
+        let bars = &PALETTES[self.palette_index % PALETTES.len()];
 
         let bar_w = FRAME_WIDTH / 8;
         let sweep_x = ((self.frame_index as usize * 12) % FRAME_WIDTH) & !1;
@@ -131,35 +167,51 @@ impl TestPatternGenerator {
     }
 }
 
-/// Optional soft 440 Hz (Venue A) / 554 Hz (Venue B) sine tone generator for test mode.
+/// Optional soft modulated 440 Hz (Venue A) / 554 Hz (Venue B) sine tone generator for test mode.
 pub struct TestToneGenerator {
     phase: f64,
+    env_phase: f64,
     freq_hz: f64,
-    amplitude: f32,
+    base_amplitude: f32,
 }
 
 impl TestToneGenerator {
     pub fn new(venue_label: &str) -> Self {
-        let freq_hz = if venue_label.contains('b') || venue_label.contains('B') {
-            554.37 // C#5
-        } else {
+        const SCALE: [f64; 6] = [440.0, 554.37, 329.63, 392.0, 493.88, 659.25];
+        let lower = venue_label.to_ascii_lowercase();
+        let freq_hz = if lower == "venue-a" {
             440.0 // A4
+        } else if lower == "venue-b" || lower.contains('b') {
+            554.37 // C#5
+        } else if lower.contains('a') {
+            440.0
+        } else {
+            SCALE[(hash_venue_label(&lower) as usize) % SCALE.len()]
         };
         Self {
             phase: 0.0,
+            env_phase: 0.0,
             freq_hz,
-            amplitude: 0.08, // Gentle -22 dBFS tone
+            base_amplitude: 0.08, // Gentle ~-22 dBFS center with smooth breathing envelope
         }
     }
 
     pub fn fill_i16(&mut self, out: &mut [i16], sample_rate: u32) {
-        let step = 2.0 * std::f64::consts::PI * self.freq_hz / sample_rate as f64;
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let step = two_pi * self.freq_hz / sample_rate as f64;
+        // Gentle 0.75 Hz cadence so VU meters visibly breathe and peak-hold activates
+        let env_step = two_pi * 0.75 / sample_rate as f64;
         for sample in out.iter_mut() {
-            let v = (self.phase.sin() as f32 * self.amplitude * i16::MAX as f32) as i16;
+            let env = self.base_amplitude + 0.045 * (self.env_phase.sin() as f32);
+            let v = (self.phase.sin() as f32 * env * i16::MAX as f32) as i16;
             *sample = v;
             self.phase += step;
-            if self.phase >= 2.0 * std::f64::consts::PI {
-                self.phase -= 2.0 * std::f64::consts::PI;
+            if self.phase >= two_pi {
+                self.phase -= two_pi;
+            }
+            self.env_phase += env_step;
+            if self.env_phase >= two_pi {
+                self.env_phase -= two_pi;
             }
         }
     }
