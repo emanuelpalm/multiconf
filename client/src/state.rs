@@ -9,10 +9,11 @@ use crate::config::{ClientConfig, OperatingMode, VideoCodecChoice, VideoSourceKi
 pub const FRAME_WIDTH: usize = 1280;
 pub const FRAME_HEIGHT: usize = 720;
 pub const TARGET_FPS: u32 = 30;
-pub const FRAME_INTERVAL: Duration = Duration::from_nanos(33_333_333);
+pub const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / TARGET_FPS as u64);
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
-pub const AUDIO_SAMPLES_PER_FRAME: usize = 1_600; // 48_000 / 30
+pub const AUDIO_SAMPLES_PER_FRAME: usize = (AUDIO_SAMPLE_RATE / TARGET_FPS) as usize;
 pub const STALE_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub const METER_STALE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Acquires a read lock without panicking if another thread panicked while holding the lock.
@@ -70,6 +71,7 @@ impl RoutingState {
     }
 
     /// Returns true if the given venue is currently broadcasting ON AIR.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn is_venue_broadcasting(&self, my_venue_id: &str) -> bool {
         self.active_venue == my_venue_id
     }
@@ -85,6 +87,7 @@ pub enum ConnectionStatus {
 }
 
 impl ConnectionStatus {
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn label(&self) -> String {
         match self {
             ConnectionStatus::Disconnected => "Disconnected".to_string(),
@@ -174,6 +177,7 @@ impl AudioMeterAtomics {
         self.last_updated_ms.store(0, Ordering::Relaxed);
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn is_fresh(&self, max_age: Duration) -> bool {
         let last = self.last_updated_ms.load(Ordering::Relaxed);
         if last == 0 {
@@ -183,6 +187,7 @@ impl AudioMeterAtomics {
         Duration::from_millis(now_ms.saturating_sub(last)) < max_age
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn rms(&self) -> f32 {
         if !self.is_fresh(METER_STALE_TIMEOUT) {
             return 0.0;
@@ -190,6 +195,7 @@ impl AudioMeterAtomics {
         f32::from_bits(self.rms_bits.load(Ordering::Relaxed))
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn peak(&self) -> f32 {
         if !self.is_fresh(METER_STALE_TIMEOUT) {
             return 0.0;
@@ -197,15 +203,18 @@ impl AudioMeterAtomics {
         f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
     }
 
+    #[cfg(test)]
     pub fn rms_db(&self) -> f32 {
         linear_to_db(self.rms())
     }
 
+    #[cfg(test)]
     pub fn peak_db(&self) -> f32 {
         linear_to_db(self.peak())
     }
 }
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn linear_to_db(val: f32) -> f32 {
     if val <= 1e-4 {
         -80.0
@@ -225,7 +234,9 @@ pub struct FrameSlot {
 
 pub struct StampedUyvyFrame {
     pub data: Arc<Vec<u8>>,
+    #[allow(dead_code)]
     pub width: usize,
+    #[allow(dead_code)]
     pub height: usize,
     pub received_at: Instant,
 }
@@ -246,6 +257,7 @@ impl FrameSlot {
         }
     }
 
+    #[cfg(test)]
     pub fn store(&self, data: Vec<u8>, width: usize, height: usize) {
         self.store_arc(Arc::new(data), width, height);
     }
@@ -297,6 +309,7 @@ impl FrameSlot {
         Duration::from_millis(now_ms.saturating_sub(last)) < max_age
     }
 
+    #[cfg(test)]
     pub fn frame_count(&self) -> u64 {
         self.frame_count.load(Ordering::Relaxed)
     }
@@ -387,6 +400,7 @@ impl AppState {
         })
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn snapshot(&self) -> StatusSnapshot {
         let cfg = read_lock(&self.config).clone();
         let routing = read_lock(&self.routing).clone();
@@ -452,6 +466,7 @@ impl AppState {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub struct StatusSnapshot {
     pub mode: OperatingMode,
     pub active_venue_id: Option<String>,
@@ -486,6 +501,7 @@ pub struct StatusSnapshot {
 
 /// Commands sent from the GPUI-kit UI thread to the background Tokio supervisor.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub enum UiCommand {
     Connect,
     Disconnect,
@@ -566,6 +582,7 @@ mod tests {
         assert!((meter.rms() - 0.5).abs() < 1e-4);
         assert!((meter.peak() - 0.5).abs() < 1e-4);
         assert!((meter.rms_db() - (-6.0206)).abs() < 0.05);
+        assert!((meter.peak_db() - (-6.0206)).abs() < 0.05);
         meter.reset();
         assert_eq!(meter.rms(), 0.0);
         assert_eq!(meter.peak(), 0.0);
