@@ -132,17 +132,20 @@ dev:
       else
         while true; do
           for pid in "$@"; do
+            local stat
             stat="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
             if [[ -z "$stat" || "$stat" == Z* ]]; then
               wait "$pid" || return $?
               return 0
             fi
           done
-          sleep 0.5
+          sleep 0.5 &
+          wait $!
         done
       fi
     }
-    trap cleanup EXIT INT TERM
+    trap cleanup EXIT
+    trap 'cleanup; exit 0' INT TERM
 
     (cd server && exec npm run dev) > >(sed -u 's/^/[server] /') 2>&1 &
     pids+=($!)
@@ -183,17 +186,20 @@ dev-full:
       else
         while true; do
           for pid in "$@"; do
+            local stat
             stat="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
             if [[ -z "$stat" || "$stat" == Z* ]]; then
               wait "$pid" || return $?
               return 0
             fi
           done
-          sleep 0.5
+          sleep 0.5 &
+          wait $!
         done
       fi
     }
-    trap cleanup EXIT INT TERM
+    trap cleanup EXIT
+    trap 'cleanup; exit 0' INT TERM
 
     (cd server && exec npm run dev) > >(sed -u 's/^/[server]  /') 2>&1 &
     pids+=($!)
@@ -246,17 +252,20 @@ venues:
       else
         while true; do
           for pid in "$@"; do
+            local stat
             stat="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
             if [[ -z "$stat" || "$stat" == Z* ]]; then
               wait "$pid" || return $?
               return 0
             fi
           done
-          sleep 0.5
+          sleep 0.5 &
+          wait $!
         done
       fi
     }
-    trap cleanup EXIT INT TERM
+    trap cleanup EXIT
+    trap 'cleanup; exit 0' INT TERM
 
     BIN="client/target/debug/conf-client"
     "$BIN" --dev --headless --mode venue-a > >(sed -u 's/^/[venue-a] /') 2>&1 &

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nokhwa::pixel_format::RgbFormat;
-use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
+use nokhwa::utils::{CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
 use nokhwa::Camera;
 use tracing::{info, warn};
 
@@ -261,10 +261,23 @@ pub fn open_os_camera(preferred_name: &str) -> Option<Camera> {
     }
 }
 
-/// Pulls a single frame from an active `nokhwa::Camera` and converts/letterboxes it to I420.
-pub fn capture_camera_frame(cam: &mut Camera, dst: &mut I420Frame) -> bool {
-    match cam.frame() {
-        Ok(buf) => match buf.decode_image::<RgbFormat>() {
+fn decode_camera_buffer(buf: &nokhwa::Buffer, dst: &mut I420Frame) -> bool {
+    if buf.source_frame_format() == FrameFormat::MJPEG {
+        match image::load_from_memory_with_format(buf.buffer(), image::ImageFormat::Jpeg) {
+            Ok(dyn_img) => {
+                let rgb = dyn_img.to_rgb8();
+                let w = rgb.width() as usize;
+                let h = rgb.height() as usize;
+                rgb24_to_i420_letterbox(rgb.as_raw(), w, h, dst);
+                true
+            }
+            Err(err) => {
+                warn!("Camera MJPEG decode error: {err}");
+                false
+            }
+        }
+    } else {
+        match buf.decode_image::<RgbFormat>() {
             Ok(img) => {
                 let w = img.width() as usize;
                 let h = img.height() as usize;
@@ -275,7 +288,14 @@ pub fn capture_camera_frame(cam: &mut Camera, dst: &mut I420Frame) -> bool {
                 warn!("Camera frame decode error: {err}");
                 false
             }
-        },
+        }
+    }
+}
+
+/// Pulls a single frame from an active `nokhwa::Camera` and converts/letterboxes it to I420.
+pub fn capture_camera_frame(cam: &mut Camera, dst: &mut I420Frame) -> bool {
+    match cam.frame() {
+        Ok(buf) => decode_camera_buffer(&buf, dst),
         Err(err) => {
             warn!("Camera capture error: {err}");
             false
@@ -345,5 +365,26 @@ mod tests {
         tone.fill_i16(&mut samples, 48_000);
         let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
         assert!(peak > 1000 && peak < 5000);
+    }
+
+    #[test]
+    fn mjpeg_buffer_decodes_without_mozjpeg() {
+        use std::io::Cursor;
+
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([235, 235, 235]));
+        let mut jpeg_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let buf = nokhwa::Buffer::new(
+            nokhwa::utils::Resolution::new(16, 16),
+            &jpeg_bytes,
+            FrameFormat::MJPEG,
+        );
+        let mut dst = I420Frame::new(FRAME_WIDTH, FRAME_HEIGHT);
+        assert!(decode_camera_buffer(&buf, &mut dst));
+        // Center pixel of the letterboxed white square should have bright luma
+        let center_y = dst.y[(FRAME_HEIGHT / 2) * FRAME_WIDTH + (FRAME_WIDTH / 2)];
+        assert!(center_y > 200, "expected bright center luma, got {center_y}");
     }
 }
