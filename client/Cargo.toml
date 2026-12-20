@@ -26,8 +26,12 @@ grafton-ndi = "3.1.0"
 cpal = "0.18.2"
 ringbuf = "0.6.0"
 
-# OS camera fallback (Media Foundation on Windows, V4L2 on Linux)
-nokhwa = { version = "0.10.11", features = ["input-native"] }
+# OS camera fallback (Media Foundation on Windows, V4L2 on Linux, AVFoundation on macOS).
+# Default `decoding` is disabled to avoid pulling in `mozjpeg-sys`, whose C symbols
+# (`_jpeg_natural_order`) collide with libwebrtc's bundled libjpeg-turbo; MJPEG frames
+# are decoded in pure Rust via `image`'s `jpeg` (zune-jpeg) feature instead.
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-native"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 
 # Async runtime, HTTP token client, serialization, config, logging, CLI
 tokio = { version = "1.54.2", features = ["full"] }
