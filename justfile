@@ -75,6 +75,22 @@ livekit-up:
       exit 1
     fi
 
+    if [[ -z "${LIVEKIT_NODE_IP:-}" ]]; then
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        default_iface="$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}' || true)"
+        if [[ -n "$default_iface" ]]; then
+          LIVEKIT_NODE_IP="$(ipconfig getifaddr "$default_iface" 2>/dev/null || true)"
+        fi
+        if [[ -z "${LIVEKIT_NODE_IP:-}" ]]; then
+          LIVEKIT_NODE_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+        fi
+      else
+        LIVEKIT_NODE_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+      fi
+      export LIVEKIT_NODE_IP="${LIVEKIT_NODE_IP:-127.0.0.1}"
+    fi
+    echo "==> Starting LiveKit SFU with advertised node IP: ${LIVEKIT_NODE_IP}"
+
     docker compose -f deploy/docker-compose.dev.yml up -d
     printf "Waiting for LiveKit SFU on http://127.0.0.1:7880"
     for _ in $(seq 1 30); do
